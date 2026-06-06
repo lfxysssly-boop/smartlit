@@ -1,0 +1,156 @@
+﻿"""SQLite state database for SmartLit."""
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+from smartlit.models import LiteratureRecord, ProcessingStatus
+
+
+class Database:
+    """SQLite-backed state database for literature records."""
+
+    def __init__(self, db_path: str = "smartlit.db") -> None:
+        """Create SQLite connection, enable row_factory, init tables."""
+        self._conn = sqlite3.connect(db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._init_tables()
+
+    def _init_tables(self) -> None:
+        """Create records table and indexes."""
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS records (
+                file_id TEXT PRIMARY KEY,
+                original_path TEXT NOT NULL,
+                file_hash TEXT NOT NULL UNIQUE,
+                title TEXT,
+                authors TEXT,
+                year INTEGER,
+                doi TEXT,
+                status TEXT DEFAULT 'pending',
+                mineru_output_path TEXT,
+                ai_output_path TEXT,
+                obsidian_note_path TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_records_file_hash
+                ON records(file_hash);
+
+            CREATE INDEX IF NOT EXISTS idx_records_status
+                ON records(status);
+            """
+        )
+        self._conn.commit()
+
+    def upsert_record(self, record: LiteratureRecord) -> None:
+        """Insert or update a record. Serializes fields for storage."""
+        now = datetime.now().isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO records (
+                file_id, original_path, file_hash, title, authors,
+                year, doi, status, mineru_output_path, ai_output_path,
+                obsidian_note_path, error_message, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_id) DO UPDATE SET
+                original_path = excluded.original_path,
+                file_hash = excluded.file_hash,
+                title = excluded.title,
+                authors = excluded.authors,
+                year = excluded.year,
+                doi = excluded.doi,
+                status = excluded.status,
+                mineru_output_path = excluded.mineru_output_path,
+                ai_output_path = excluded.ai_output_path,
+                obsidian_note_path = excluded.obsidian_note_path,
+                error_message = excluded.error_message,
+                updated_at = excluded.updated_at
+            """,
+            (
+                record.file_id,
+                str(record.original_path),
+                record.file_hash,
+                record.title,
+                json.dumps(record.authors),
+                record.year,
+                record.doi,
+                record.status.value,
+                str(record.mineru_output_path) if record.mineru_output_path else None,
+                str(record.ai_output_path) if record.ai_output_path else None,
+                str(record.obsidian_note_path) if record.obsidian_note_path else None,
+                record.error_message,
+                record.created_at.isoformat(),
+                now,
+            ),
+        )
+        self._conn.commit()
+
+    def get_record(self, file_id: str) -> LiteratureRecord | None:
+        """Retrieve a record by file_id."""
+        cursor = self._conn.execute(
+            "SELECT * FROM records WHERE file_id = ?", (file_id,)
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return self._row_to_record(row)
+
+    def get_pending_records(self) -> list[LiteratureRecord]:
+        """Retrieve all records with status 'pending'."""
+        cursor = self._conn.execute(
+            "SELECT * FROM records WHERE status = ?",
+            (ProcessingStatus.PENDING.value,),
+        )
+        return [self._row_to_record(row) for row in cursor.fetchall()]
+
+    def update_status(
+        self,
+        file_id: str,
+        status: ProcessingStatus,
+        error_message: str | None = None,
+    ) -> None:
+        """Update record status and optionally error_message."""
+        self._conn.execute(
+            """
+            UPDATE records
+            SET status = ?, error_message = ?, updated_at = ?
+            WHERE file_id = ?
+            """,
+            (status.value, error_message, datetime.now().isoformat(), file_id),
+        )
+        self._conn.commit()
+
+    def exists_by_hash(self, file_hash: str) -> bool:
+        """Check whether a record with the given hash exists."""
+        cursor = self._conn.execute(
+            "SELECT 1 FROM records WHERE file_hash = ?", (file_hash,)
+        )
+        return cursor.fetchone() is not None
+
+    def _row_to_record(self, row: sqlite3.Row) -> LiteratureRecord:
+        """Convert a sqlite3.Row to a LiteratureRecord."""
+        return LiteratureRecord(
+            file_id=row["file_id"],
+            original_path=Path(row["original_path"]),
+            file_hash=row["file_hash"],
+            title=row["title"],
+            authors=json.loads(row["authors"]) if row["authors"] else [],
+            year=row["year"],
+            doi=row["doi"],
+            status=ProcessingStatus(row["status"]),
+            mineru_output_path=Path(row["mineru_output_path"]) if row["mineru_output_path"] else None,
+            ai_output_path=Path(row["ai_output_path"]) if row["ai_output_path"] else None,
+            obsidian_note_path=Path(row["obsidian_note_path"]) if row["obsidian_note_path"] else None,
+            error_message=row["error_message"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def close(self) -> None:
+        """Close the database connection."""
+        self._conn.close()
