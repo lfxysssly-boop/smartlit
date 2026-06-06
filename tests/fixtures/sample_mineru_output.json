@@ -1,0 +1,6 @@
+{
+  "content": "# Sample Paper Title\n\n## Abstract\n\nThis is a sample abstract about machine learning in healthcare.\n\n## 1. Introduction\n\nRecent advances in deep learning have shown promise [1][2].\n\n## 2. Methods\n\nWe used a convolutional neural network (CNN) architecture.\n\np < 0.001 for primary outcome.\n\n| Model | Accuracy | F1 |\n|-------|----------|----|\n| CNN   | 0.95     | 0.93 |\n| SVM   | 0.87     | 0.85 |\n\n## 3. Results\n\nOur model achieved state-of-the-art performance [3].\n\n## References\n\n[1] Smith et al., 2023, Nature Medicine\n[2] Johnson et al., 2024, Lancet Digital Health\n[3] Chen et al., 2024, JAMA",
+  "metadata": { "pages": 12, "language": "en", "format": "pdf" },
+  "images": [],
+  "tables": [{ "page": 3, "content": "| Model | Accuracy | F1 |\n|-------|----------|----|\n| CNN   | 0.95     | 0.93 |\n| SVM   | 0.87     | 0.85 |" }]
+}
