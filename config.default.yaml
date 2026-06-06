@@ -1,0 +1,49 @@
+# SmartLit default configuration
+
+scan:
+  scan_dir: "~/Documents/文献库"
+  file_extensions:
+    - ".pdf"
+    - ".caj"
+    - ".nh"
+    - ".kdh"
+    - ".docx"
+  ignore_patterns:
+    - "*.tmp"
+    - ".*"
+    - "~*"
+  watch_mode: false
+
+ai:
+  model: "gpt-4o-mini"
+  api_base: null
+  api_key_env: "OPENAI_API_KEY"
+  default_granularity: "abstract"
+  max_retries: 3
+  timeout_seconds: 120
+  max_concurrent: 5
+  temperature: 0.1
+  cache_enabled: true
+
+mineru:
+  enabled: true
+  output_format: "markdown"
+  extract_images: true
+  extract_tables: true
+  memory_limit_mb: 2048
+
+obsidian:
+  vault_path: "~/Documents/ObsidianVault"
+  output_folder: "文献笔记"
+  note_template: "default"
+  link_style: "wiki"
+  add_frontmatter: true
+  add_source_link: true
+
+database:
+  path: "smartlit.db"
+
+logging:
+  level: "INFO"
+  file: "smartlit.log"
+  format: "structured"
