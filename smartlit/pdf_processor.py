@@ -1,4 +1,4 @@
-"""PDF processing module using MinerU.
+﻿"""PDF processing module using MinerU.
 
 Wraps MinerU's magic-pdf tool for structured PDF extraction.
 The _run_mineru method is a stub — tests should mock it.
@@ -49,14 +49,79 @@ class PDFProcessor:
             return None
 
     def _run_mineru(self, pdf_path: Path) -> dict:
-        """Execute MinerU on the given PDF.
+        """Execute MinerU CLI on the given PDF and return structured output.
 
-        This is intentionally a stub — concrete implementation depends on
-        MinerU CLI/API integration.  Tests should mock this method.
+        Uses subprocess to call: mineru -p <pdf> -o <output> -b pipeline
+        Avoids Python import dependency chain issues.
         """
-        raise NotImplementedError(
-            "_run_mineru is a stub — override or mock in tests"
+        import subprocess
+        import json
+
+        task_output = self.output_dir / pdf_path.stem
+        task_output.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            "mineru",
+            "-p", str(pdf_path),
+            "-o", str(task_output),
+            "-b", "pipeline",
+        ]
+        logger.info("Running MinerU: %s", " ".join(cmd))
+
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            encoding="utf-8",
+            errors="replace",
         )
+
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"MinerU failed (exit {result.returncode}): {result.stderr[:500]}"
+            )
+
+        # Read markdown output
+        md_files = list(task_output.rglob("*.md"))
+        content = ""
+        if md_files:
+            content = md_files[0].read_text(encoding="utf-8")
+
+        # Read middle.json for metadata
+        metadata: dict = {}
+        middle_files = list(task_output.rglob("*_middle.json"))
+        if middle_files:
+            with open(middle_files[0], encoding="utf-8") as f:
+                middle = json.load(f)
+            metadata = {
+                "pages": len(middle.get("pdf_info", [])),
+                "source_file": str(pdf_path),
+            }
+
+        # Collect extracted images
+        images: list[dict] = []
+        images_dir = task_output / "images"
+        if images_dir.exists():
+            for img in images_dir.iterdir():
+                images.append({"path": str(img), "name": img.name})
+
+        # Collect content_list.json entries (tables, figures, etc.)
+        tables: list[dict] = []
+        cl_files = list(task_output.rglob("*_content_list.json"))
+        if cl_files:
+            with open(cl_files[0], encoding="utf-8") as f:
+                content_list = json.load(f)
+            for entry in content_list:
+                if entry.get("type") == "table":
+                    tables.append(entry)
+
+        return {
+            "content": content,
+            "metadata": metadata,
+            "images": images,
+            "tables": tables,
+        }
 
     @staticmethod
     def _parse_output(raw: dict) -> ParseResult:
