@@ -11,7 +11,7 @@ from smartlit.pipeline import Pipeline
 from smartlit.db import Database
 from smartlit.utils.logger import setup_logger
 
-app = typer.Typer(name="smartlit", help="📚 SmartLit — 学术文献智能处理系统", add_completion=False)
+app = typer.Typer(name="smartlit", help="SmartLit - 学术文献智能处理系统", add_completion=False)
 console = Console()
 
 
@@ -25,7 +25,7 @@ def run(
     config = load_config(config_path)
     if scan_dir:
         config.scan.scan_dir = scan_dir
-    console.print("[bold green]📚 SmartLit 开始运行[/bold green]")
+    console.print("[bold green]SmartLit 开始运行[/bold green]")
     console.print(f"  扫描目录: {config.scan.scan_dir}")
     console.print(f"  AI模型: {config.ai.model}")
     console.print(f"  输出目录: {config.obsidian.vault_path}/{config.obsidian.output_folder}")
@@ -38,9 +38,9 @@ def run(
             ignore_patterns=config.scan.ignore_patterns,
         )
         files = scanner.scan(config.scan.scan_dir)
-        console.print(f"\n[yellow]🔍 预览模式 — 发现 {len(files)} 个文件:[/yellow]")
+        console.print(f"\n[yellow]预览模式 — 发现 {len(files)} 个文件:[/yellow]")
         for f in files[:20]:
-            console.print(f"  📄 {f.name}")
+            console.print(f"    {f.name}")
         if len(files) > 20:
             console.print(f"  ... 还有 {len(files) - 20} 个文件")
         return
@@ -65,7 +65,7 @@ def status(config_path: str = typer.Option("config.default.yaml", "--config", "-
     """查看处理状态统计"""
     config = load_config(config_path)
     db = Database(config.database.path)
-    console.print("[bold]📊 文献处理状态[/bold]")
+    console.print("[bold]文献处理状态[/bold]")
     pending = db.get_pending_records()
     console.print(f"  待处理: {len(pending)} 篇")
     db.close()
@@ -79,9 +79,9 @@ def init(output_path: str = typer.Option("config.yaml", "--output", "-o")):
     default_config = Path(__file__).parent.parent / "config.default.yaml"
     if default_config.exists():
         shutil.copy(default_config, output_path)
-        console.print(f"[green]✅ 配置文件已生成: {output_path}[/green]")
+        console.print(f"[green]配置文件已生成: {output_path}[/green]")
     else:
-        console.print("[red]❌ 未找到默认配置模板[/red]")
+        console.print("[red]未找到默认配置模板[/red]")
 
 
 if __name__ == "__main__":
