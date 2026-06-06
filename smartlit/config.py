@@ -1,7 +1,7 @@
-"""Configuration system for SmartLit."""
+﻿"""Configuration system for SmartLit."""
 
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field
@@ -26,7 +26,7 @@ class AIConfig(BaseModel):
     model: str = "gpt-4o-mini"
     api_base: Optional[str] = None
     api_key_env: str = "OPENAI_API_KEY"
-    default_granularity: str = "abstract"
+    default_granularity: Literal["abstract", "full_text", "custom"] = "abstract"
     max_retries: int = 3
     timeout_seconds: int = 120
     max_concurrent: int = 5
@@ -38,7 +38,7 @@ class MinerUConfig(BaseModel):
     """MinerU document parser configuration."""
 
     enabled: bool = True
-    output_format: str = "markdown"
+    output_format: Literal["markdown", "json", "text"] = "markdown"
     extract_images: bool = True
     extract_tables: bool = True
     memory_limit_mb: int = 2048
@@ -50,7 +50,7 @@ class ObsidianConfig(BaseModel):
     vault_path: str = "~/Documents/ObsidianVault"
     output_folder: str = "文献笔记"
     note_template: str = "default"
-    link_style: str = "wiki"
+    link_style: Literal["wiki", "markdown"] = "wiki"
     add_frontmatter: bool = True
     add_source_link: bool = True
 
@@ -66,7 +66,7 @@ class LoggingConfig(BaseModel):
 
     level: str = "INFO"
     file: Optional[str] = "smartlit.log"
-    format: str = "structured"
+    format: Literal["structured", "plain"] = "structured"
 
 
 class SmartLitConfig(BaseModel):
@@ -81,22 +81,11 @@ class SmartLitConfig(BaseModel):
 
 
 def load_config(path: Path | str = "config.default.yaml") -> SmartLitConfig:
-    """Load configuration from a YAML file, merging with defaults.
-
-    Missing fields in the YAML will use Pydantic defaults.
-    """
+    """Load configuration from a YAML file, merging with defaults."""
     path = Path(path)
     if path.exists():
         with open(path, encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
     else:
         raw = {}
-
-    return SmartLitConfig(
-        scan=ScanConfig(**raw.get("scan", {})),
-        ai=AIConfig(**raw.get("ai", {})),
-        mineru=MinerUConfig(**raw.get("mineru", {})),
-        obsidian=ObsidianConfig(**raw.get("obsidian", {})),
-        database=DatabaseConfig(**raw.get("database", {})),
-        logging=LoggingConfig(**raw.get("logging", {})),
-    )
+    return SmartLitConfig.model_validate(raw)
