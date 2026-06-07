@@ -1,4 +1,4 @@
-"""Configuration system for SmartLit (Task 28 + Phase 2.1 enhanced).
+"""Configuration system for SmartLit (Task 28 + Phase 2.1 enhanced + Phase 4).
 
 Supports environment variable overrides, multi-environment profiles,
 and validation rules.
@@ -148,9 +148,6 @@ class ReportConfig(BaseModel):
     save_summary: bool = True
 
 
-
-
-
 class ImageConverterConfig(BaseModel):
     """Image-to-PDF converter configuration (Phase 2.2 T2.3)."""
 
@@ -166,17 +163,18 @@ class ImportHubConfig(BaseModel):
     """Unified import hub configuration (Phase 2.2 T2.7)."""
 
     enabled: bool = True
-    import_dir: str = "~/Documents/\u6587\u732e\u5bfc\u5165"
+    import_dir: str = "~/Documents/文献导入"
     auto_scan: bool = True
     supported_export_formats: list[str] = Field(
         default_factory=lambda: [".ris", ".bib", ".xml", ".csv", ".enw"]
     )
 
+
 class LanguageDetectorConfig(BaseModel):
-    """Language and OCR detection configuration (Phase 3 T3.3)."""
+    """Language and OCR detection configuration (Phase 3 T3.1)."""
 
     enabled: bool = True
-    sample_pages: int = Field(default=3, ge=1, le=20)
+    sample_pages: int = Field(default=3, ge=1)
     min_chars_per_page: int = Field(default=50, ge=0)
     min_printable_ratio: float = Field(default=0.3, ge=0.0, le=1.0)
     default_language: str = "ch"
@@ -208,6 +206,58 @@ class APIConfig(BaseModel):
     auth_token: str | None = None
 
 
+# --- Phase 4: New configuration classes ---
+
+class SchedulerConfig(BaseModel):
+    """Scheduled scanning configuration (Phase 4 T4.1)."""
+
+    enabled: bool = False
+    interval_minutes: int = 60
+    scan_on_startup: bool = False
+    max_consecutive_errors: int = 5
+
+
+class ClassifierConfig(BaseModel):
+    """AI classification configuration (Phase 4 T4.2)."""
+
+    enabled: bool = True
+    use_llm: bool = True
+    confidence_threshold: float = 0.7
+    fallback_to_rules: bool = True
+    categories: list[str] = Field(
+        default_factory=lambda: [
+            "philosophy", "economics", "law", "education", "literature",
+            "history", "science", "engineering", "agriculture", "medical",
+            "military", "management", "art", "other",
+        ]
+    )
+
+
+class NotionSyncConfig(BaseModel):
+    """Notion sync configuration (Phase 4 T4.4)."""
+
+    enabled: bool = False
+    api_token: Optional[str] = None
+    api_token_env: str = "NOTION_API_TOKEN"
+    database_id: Optional[str] = None
+    sync_fields: list[str] = Field(
+        default_factory=lambda: [
+            "title", "authors", "year", "doi", "category", "abstract",
+        ]
+    )
+
+
+class WebhookConfig(BaseModel):
+    """Webhook notification configuration (Phase 4 T4.4)."""
+
+    enabled: bool = False
+    urls: list[str] = Field(default_factory=list)
+    events: list[str] = Field(
+        default_factory=lambda: ["completed", "failed"]
+    )
+    secret: Optional[str] = None
+
+
 class SmartLitConfig(BaseModel):
     """Root configuration for SmartLit."""
 
@@ -227,6 +277,10 @@ class SmartLitConfig(BaseModel):
     structured_output: StructuredOutputConfig = Field(default_factory=StructuredOutputConfig)
     zotero: ZoteroConfig = Field(default_factory=ZoteroConfig)
     api: APIConfig = Field(default_factory=APIConfig)
+    scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
+    classifier: ClassifierConfig = Field(default_factory=ClassifierConfig)
+    notion_sync: NotionSyncConfig = Field(default_factory=NotionSyncConfig)
+    webhook: WebhookConfig = Field(default_factory=WebhookConfig)
 
     @model_validator(mode="after")
     def _apply_env_overrides(self) -> "SmartLitConfig":
@@ -237,23 +291,32 @@ class SmartLitConfig(BaseModel):
 
 # --- Environment variable mapping ---
 _ENV_MAP: dict[str, tuple[str, str]] = {
-    "SMARTLIT_AI_MODEL":        ("ai", "model"),
-    "SMARTLIT_AI_API_BASE":     ("ai", "api_base"),
-    "SMARTLIT_AI_API_KEY_ENV":  ("ai", "api_key_env"),
-    "SMARTLIT_AI_GRANULARITY":  ("ai", "default_granularity"),
-    "SMARTLIT_AI_MAX_RETRIES":  ("ai", "max_retries"),
-    "SMARTLIT_AI_TIMEOUT":      ("ai", "timeout_seconds"),
-    "SMARTLIT_AI_CONCURRENT":   ("ai", "max_concurrent"),
-    "SMARTLIT_AI_TEMPERATURE":  ("ai", "temperature"),
-    "SMARTLIT_SCAN_DIR":        ("scan", "scan_dir"),
-    "SMARTLIT_DB_PATH":         ("database", "path"),
-    "SMARTLIT_LOG_LEVEL":       ("logging", "level"),
-    "SMARTLIT_VAULT_PATH":      ("obsidian", "vault_path"),
-    "SMARTLIT_API_HOST":        ("api", "host"),
-    "SMARTLIT_API_PORT":        ("api", "port"),
-    "SMARTLIT_API_TOKEN":       ("api", "auth_token"),
-    "SMARTLIT_MINERU_BACKEND":  ("mineru", "backend"),
-    "SMARTLIT_AI_TEMPLATE":    ("ai", "default_template"),
+    "SMARTLIT_AI_MODEL":           ("ai", "model"),
+    "SMARTLIT_AI_API_BASE":        ("ai", "api_base"),
+    "SMARTLIT_AI_API_KEY_ENV":     ("ai", "api_key_env"),
+    "SMARTLIT_AI_GRANULARITY":     ("ai", "default_granularity"),
+    "SMARTLIT_AI_MAX_RETRIES":     ("ai", "max_retries"),
+    "SMARTLIT_AI_TIMEOUT":         ("ai", "timeout_seconds"),
+    "SMARTLIT_AI_CONCURRENT":      ("ai", "max_concurrent"),
+    "SMARTLIT_AI_TEMPERATURE":     ("ai", "temperature"),
+    "SMARTLIT_SCAN_DIR":           ("scan", "scan_dir"),
+    "SMARTLIT_DB_PATH":            ("database", "path"),
+    "SMARTLIT_LOG_LEVEL":          ("logging", "level"),
+    "SMARTLIT_VAULT_PATH":         ("obsidian", "vault_path"),
+    "SMARTLIT_API_HOST":           ("api", "host"),
+    "SMARTLIT_API_PORT":           ("api", "port"),
+    "SMARTLIT_API_TOKEN":          ("api", "auth_token"),
+    "SMARTLIT_MINERU_BACKEND":     ("mineru", "backend"),
+    "SMARTLIT_AI_TEMPLATE":        ("ai", "default_template"),
+    "SMARTLIT_MINERU_OCR":         ("mineru", "enable_ocr"),
+    "SMARTLIT_MINERU_FORMULA":     ("mineru", "enable_formula"),
+    "SMARTLIT_LANGUAGE_DETECTOR":  ("language_detector", "enabled"),
+    "SMARTLIT_NOTION_TOKEN":       ("notion_sync", "api_token"),
+    "SMARTLIT_WEBHOOK_URLS":       ("webhook", "urls"),
+    "SMARTLIT_SCHEDULER_ENABLED":  ("scheduler", "enabled"),
+    "SMARTLIT_SCHEDULER_INTERVAL": ("scheduler", "interval_minutes"),
+    "SMARTLIT_CLASSIFIER_ENABLED": ("classifier", "enabled"),
+    "SMARTLIT_CLASSIFIER_USE_LLM": ("classifier", "use_llm"),
 }
 
 
@@ -347,6 +410,49 @@ def validate_config(config: SmartLitConfig) -> ConfigValidationResult:
     db_path = Path(config.database.path)
     if not db_path.parent.exists():
         result.warnings.append("Database parent directory does not exist: %s" % db_path.parent)
+
+    # Phase 4: Classifier config checks
+    if not (0.0 <= config.classifier.confidence_threshold <= 1.0):
+        result.errors.append("classifier.confidence_threshold must be 0.0-1.0")
+        result.valid = False
+
+    # Phase 4: Scheduler config checks
+    if config.scheduler.interval_minutes < 1:
+        result.errors.append("scheduler.interval_minutes must be >= 1")
+        result.valid = False
+
+    if config.scheduler.max_consecutive_errors < 1:
+        result.errors.append("scheduler.max_consecutive_errors must be >= 1")
+        result.valid = False
+
+    # Phase 4: MinerU enhanced checks
+    if config.mineru.max_pages < 1:
+        result.errors.append("mineru.max_pages must be >= 1")
+        result.valid = False
+
+    if config.mineru.max_file_size_mb < 1:
+        result.errors.append("mineru.max_file_size_mb must be >= 1")
+        result.valid = False
+
+    # Phase 4: Language detector checks
+    if config.language_detector.sample_pages < 1:
+        result.errors.append("language_detector.sample_pages must be >= 1")
+        result.valid = False
+
+    if not (0.0 <= config.language_detector.min_printable_ratio <= 1.0):
+        result.errors.append("language_detector.min_printable_ratio must be 0.0-1.0")
+        result.valid = False
+
+    # Phase 4: Webhook URL format check
+    for url in config.webhook.urls:
+        if not url.startswith(("http://", "https://")):
+            result.errors.append("webhook URL must start with http:// or https://: %s" % url)
+            result.valid = False
+
+    # Phase 4: Notion database_id format check (if enabled)
+    if config.notion_sync.enabled and not config.notion_sync.database_id:
+        result.errors.append("notion_sync.database_id is required when notion_sync is enabled")
+        result.valid = False
 
     return result
 

@@ -45,6 +45,26 @@ class Database:
                 ON records(status);
             """
         )
+        # Phase 4: Migration - add new columns if missing
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN category TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN classification_confidence REAL")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN classification_method TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN last_stage TEXT")
+        except sqlite3.OperationalError:
+            pass
+
+
+
         self._conn.commit()
 
     def upsert_record(self, record: LiteratureRecord) -> None:
@@ -55,8 +75,9 @@ class Database:
             INSERT INTO records (
                 file_id, original_path, file_hash, title, authors,
                 year, doi, status, mineru_output_path, ai_output_path,
-                obsidian_note_path, error_message, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                obsidian_note_path, error_message, created_at, updated_at,
+                category, classification_confidence, classification_method, last_stage
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_id) DO UPDATE SET
                 original_path = excluded.original_path,
                 file_hash = excluded.file_hash,
@@ -69,7 +90,11 @@ class Database:
                 ai_output_path = excluded.ai_output_path,
                 obsidian_note_path = excluded.obsidian_note_path,
                 error_message = excluded.error_message,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                category = excluded.category,
+                classification_confidence = excluded.classification_confidence,
+                classification_method = excluded.classification_method,
+                last_stage = excluded.last_stage
             """,
             (
                 record.file_id,
@@ -86,6 +111,7 @@ class Database:
                 record.error_message,
                 record.created_at.isoformat(),
                 now,
+                record.category, record.classification_confidence, record.classification_method, record.last_stage,
             ),
         )
         self._conn.commit()
@@ -149,6 +175,7 @@ class Database:
             error_message=row["error_message"],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
+            category=row["category"], classification_confidence=row["classification_confidence"], classification_method=row["classification_method"], last_stage=row["last_stage"],
         )
 
 

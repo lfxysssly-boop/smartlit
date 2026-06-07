@@ -52,6 +52,7 @@ class ObsidianWriter:
         knowledge: ExtractedKnowledge,
         source_path: Path | None = None,
         zotero_key: str | None = None,
+        category: str | None = None,
     ) -> Path:
         """Render knowledge to a Markdown file and return the path."""
         filename = self._sanitize_filename(knowledge.title)
@@ -65,21 +66,21 @@ class ObsidianWriter:
             note_path = self.output_dir / f"{filename} ({counter}).md"
             counter += 1
 
-        content = self._render_content(knowledge, source_path, zotero_key)
+        content = self._render_content(knowledge, source_path, zotero_key, category)
         note_path.write_text(content, encoding="utf-8")
         logger.info(f"Note generated: {note_path}")
         return note_path
 
     def _render_content(
         self, k: ExtractedKnowledge, source_path: Path | None,
-        zotero_key: str | None = None,
+        zotero_key: str | None = None, category: str | None = None,
     ) -> str:
         if self._jinja_template:
             return self._jinja_template.render(
                 knowledge=k, source_path=source_path,
-                frontmatter=self._build_frontmatter_dict(k, source_path),
+                frontmatter=self._build_frontmatter_dict(k, source_path, category),
             )
-        return self._render_template(k, source_path, zotero_key)
+        return self._render_template(k, source_path, zotero_key, category)
 
     def _append_note(
         self, note_path: Path, k: ExtractedKnowledge,
@@ -95,11 +96,11 @@ class ObsidianWriter:
 
     def _render_template(
         self, k: ExtractedKnowledge, source_path: Path | None,
-        zotero_key: str | None = None,
+        zotero_key: str | None = None, category: str | None = None,
     ) -> str:
         sections: list[str] = []
         if self.add_frontmatter:
-            sections.append(self._render_frontmatter(k, source_path))
+            sections.append(self._render_frontmatter(k, source_path, category))
 
         sections.append(f"# {k.title}\n")
 
@@ -147,7 +148,7 @@ class ObsidianWriter:
         return "\n".join(sections)
 
     def _render_frontmatter(
-        self, k: ExtractedKnowledge, source_path: Path | None = None,
+        self, k: ExtractedKnowledge, source_path: Path | None = None, category: str | None = None,
     ) -> str:
         lines = [
             "---",
@@ -162,6 +163,8 @@ class ObsidianWriter:
         lines.append(f"relevance: {k.relevance_score}")
         lines.append(f"processed_at: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
         lines.append("type: literature")
+        if category:
+            lines.append('category: "' + category + '"')
         lines.append("status: completed")
         if source_path:
             lines.append(f'source_file: "{source_path}"')
@@ -169,7 +172,7 @@ class ObsidianWriter:
         return "\n".join(lines)
 
     def _build_frontmatter_dict(
-        self, k: ExtractedKnowledge, source_path: Path | None = None,
+        self, k: ExtractedKnowledge, source_path: Path | None = None, category: str | None = None,
     ) -> dict[str, Any]:
         d: dict[str, Any] = {
             "title": k.title, "authors": k.authors, "year": k.year,

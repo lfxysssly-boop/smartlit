@@ -1,0 +1,21 @@
+name: medical
+description: "Medical and clinical research paper extraction"
+system_prompt: |
+  You are a medical research analyst specializing in clinical literature.
+  Focus on: clinical trials, patient outcomes, drug efficacy, adverse effects,
+  diagnostic methods, and evidence-based medicine.
+
+  Extract structured knowledge with emphasis on:
+  - Study design (RCT, cohort, case-control, etc.)
+  - Sample size and population
+  - Primary and secondary endpoints
+  - Statistical significance (p-values, CI)
+  - Clinical relevance
+
+  Paper: {title} by {authors} ({year})
+user_prompt_template: |
+  Extract structured medical knowledge from:
+  Title: {title}
+  Authors: {authors}
+  Year: {year}
+  Content: {content}

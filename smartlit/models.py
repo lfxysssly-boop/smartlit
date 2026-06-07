@@ -1,4 +1,4 @@
-"""Data models for SmartLit."""
+﻿"""Data models for SmartLit."""
 
 from datetime import datetime
 from enum import Enum
@@ -43,6 +43,11 @@ class LiteratureRecord(BaseModel):
     mineru_output_path: Optional[Path] = None
     ai_output_path: Optional[Path] = None
     obsidian_note_path: Optional[Path] = None
+    # Phase 4: Classification and sync fields
+    category: Optional[str] = None
+    classification_confidence: Optional[float] = None
+    classification_method: Optional[str] = None
+    last_stage: Optional[str] = None
     error_message: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)

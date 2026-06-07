@@ -1,4 +1,4 @@
-"""SmartLit CLI — command-line interface for the academic literature processing system."""
+﻿"""SmartLit CLI — command-line interface for the academic literature processing system."""
 from __future__ import annotations
 
 import time
@@ -128,6 +128,111 @@ def import_stats_cmd(
         table.add_row(importer.format_name, exts, available)
 
     console.print(table)
+
+
+
+# --- Phase 4: Schedule commands ---
+schedule_app = typer.Typer(name="schedule", help="定时扫描命令")
+
+
+@schedule_app.command("start")
+def schedule_start(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """启动定时扫描"""
+    from smartlit.scheduler import ScanScheduler
+    config = load_config(config_path)
+    pipeline = Pipeline(config=config)
+    scheduler = ScanScheduler(config=config.scheduler, scan_fn=pipeline.run)
+    if scheduler.start():
+        console.print("[green]定时扫描已启动[/green]")
+        import time
+        try:
+            while True:
+                time.sleep(60)
+        except KeyboardInterrupt:
+            scheduler.stop()
+            console.print("[yellow]定时扫描已停止[/yellow]")
+    else:
+        console.print("[red]启动失败[/red]")
+
+
+@schedule_app.command("status")
+def schedule_status():
+    """查看定时扫描状态"""
+    console.print("[yellow]Scheduler status requires a running instance[/yellow]")
+
+
+app.add_typer(schedule_app, name="schedule")
+
+
+# --- Phase 4: Sync commands ---
+sync_app = typer.Typer(name="sync", help="多知识库同步命令")
+
+
+@sync_app.command("status")
+def sync_status(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """查看同步状态"""
+    config = load_config(config_path)
+    from smartlit.sync import SyncManager
+    manager = SyncManager(config)
+    status = manager.get_status()
+    table = Table(title="Sync Status")
+    table.add_column("Target", style="cyan")
+    table.add_column("Enabled")
+    table.add_column("Details")
+    for target, info in status.items():
+        table.add_row(target, str(info.get("enabled", False)), str(info))
+    console.print(table)
+
+
+@sync_app.command("test")
+def sync_test(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """测试同步连接"""
+    config = load_config(config_path)
+    from smartlit.sync import SyncManager
+    manager = SyncManager(config)
+    results = manager.test_connections()
+    for target, result in results.items():
+        status = "[green]OK[/green]" if result.get("ok") else "[red]FAILED[/red]"
+        console.print(f"  {target}: {status} - {result}")
+    if not results:
+        console.print("[yellow]No sync targets configured[/yellow]")
+
+
+app.add_typer(sync_app, name="sync")
+
+
+# --- Phase 4: Classify command ---
+@app.command()
+def classify(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+    force: bool = typer.Option(False, "--force", "-f", help="重新分类已分类记录"),
+):
+    """对已处理记录重新分类"""
+    from smartlit.classifier import DocumentClassifier
+    config = load_config(config_path)
+    db = Database(config.database.path)
+    records = db.get_records_by_status(ProcessingStatus.COMPLETED)
+    db.close()
+    if not records:
+        console.print("[yellow]没有已完成的记录[/yellow]")
+        return
+    classifier = DocumentClassifier(config=config.classifier)
+    classified = 0
+    for rec in records:
+        if rec.category and not force:
+            continue
+        result = classifier.classify(
+            title=rec.title, authors=rec.authors, year=rec.year,
+            file_path=rec.original_path,
+        )
+        classified += 1
+    console.print(f"[green]分类完成: {classified}/{len(records)} 条记录[/green]")
 
 
 app.add_typer(import_app, name="import")

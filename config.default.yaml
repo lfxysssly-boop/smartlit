@@ -1,4 +1,4 @@
-# SmartLit default configuration
+﻿# SmartLit default configuration
 
 scan:
   scan_dir: "~/Documents/文献库"
@@ -137,3 +137,40 @@ structured_output:
   enabled: false
   output_format: "markdown"  # markdown / json / both
   include_layout: false
+
+# Phase 4: Scheduled scanning
+scheduler:
+  enabled: false
+  interval_minutes: 60
+  scan_on_startup: false
+  max_consecutive_errors: 5
+
+# Phase 4: AI classification
+classifier:
+  enabled: true
+  use_llm: true
+  confidence_threshold: 0.7
+  fallback_to_rules: true
+
+# Phase 4: Notion sync
+notion_sync:
+  enabled: false
+  api_token: null
+  api_token_env: "NOTION_API_TOKEN"
+  database_id: null
+  sync_fields:
+    - "title"
+    - "authors"
+    - "year"
+    - "doi"
+    - "category"
+    - "abstract"
+
+# Phase 4: Webhook notification
+webhook:
+  enabled: false
+  urls: []
+  events:
+    - "completed"
+    - "failed"
+  secret: null

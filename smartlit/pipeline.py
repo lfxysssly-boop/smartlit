@@ -1,4 +1,4 @@
-"""Pipeline orchestrator for SmartLit (Phase 2.1 enhanced).
+﻿"""Pipeline orchestrator for SmartLit (Phase 2.1 enhanced).
 
 Orchestrates the full literature processing pipeline:
     scan -> dedup -> format convert -> quality validate -> PDF clean
@@ -33,6 +33,8 @@ from smartlit.prompt_manager import PromptManager
 from smartlit.quality_validator import QualityValidator
 from smartlit.scanner import DocumentScanner
 from smartlit.utils.hashing import file_sha256, generate_file_id
+from smartlit.classifier import DocumentClassifier
+from smartlit.sync import SyncManager
 from smartlit.utils.logger import setup_logger
 from smartlit.utils.validators import validate_citation_format
 
@@ -65,6 +67,11 @@ class PipelineStats:
     cleaning_performed: int = 0
     password_removed: int = 0
     needs_manual: int = 0
+    # Phase 4 stats
+    classified: int = 0
+    classification_failed: int = 0
+    synced: int = 0
+    sync_failed: int = 0
 
 
 class Pipeline:
@@ -131,6 +138,17 @@ class Pipeline:
             template_dir=self.config.obsidian.template_dir,
             update_existing=self.config.obsidian.update_existing,
         )
+
+        # Phase 4: Classifier
+        self.classifier = DocumentClassifier(
+            config=self.config.classifier,
+            model=self.config.ai.model,
+            api_base=self.config.ai.api_base,
+            api_key_env=self.config.ai.api_key_env,
+        )
+
+        # Phase 4: Sync manager
+        self.sync_manager = SyncManager(self.config)
         # Phase 2.1: New components
         self.format_converter = FormatConverter(config=self.config.converter)
         self.quality_validator = QualityValidator(config=self.config.validation)
