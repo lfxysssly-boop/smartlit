@@ -1,4 +1,4 @@
-﻿# SmartLit default configuration
+# SmartLit default configuration
 
 scan:
   scan_dir: "~/Documents/文献库"
@@ -8,6 +8,8 @@ scan:
     - ".nh"
     - ".kdh"
     - ".docx"
+    - ".wd"
+    - ".vip"
   ignore_patterns:
     - "*.tmp"
     - ".*"
@@ -27,32 +29,22 @@ ai:
 
 mineru:
   enabled: true
-  # Backend options:
-  #   cloud_agent  - MinerU Agent API (no token, 10MB/20 pages)
-  #   cloud_v4     - MinerU v4 API (token required, 200MB/200 pages)
-  #   local_cli    - Local MinerU CLI (requires magic-pdf in PATH)
-  #   local_python - Local MinerU Python API (requires magic-pdf package)
-  #   markitdown   - Microsoft markitdown library (requires markitdown package)
   backend: "cloud_agent"
   output_format: "markdown"
   extract_images: true
   extract_tables: true
   memory_limit_mb: 2048
-
-  # Cloud API settings
-  api_token: null                    # or set MINERU_API_TOKEN env var
+  api_token: null
   api_token_env: "MINERU_API_TOKEN"
   api_base_url: "https://mineru.net/api"
-  model_version: "vlm"              # pipeline | vlm | MinerU-HTML (v4 only)
-  language: "ch"                    # ch | en | japan | korean | ...
+  model_version: "vlm"
+  language: "ch"
   poll_timeout: 300
   poll_interval: 5
   enable_ocr: false
   enable_formula: true
-
-  # Local settings
-  local_cli_path: "magic-pdf"       # CLI command name or full path
-  local_backend: "pipeline"         # pipeline | vlm
+  local_cli_path: "magic-pdf"
+  local_backend: "pipeline"
 
 obsidian:
   vault_path: "~/Documents/ObsidianVault"
@@ -69,3 +61,57 @@ logging:
   level: "INFO"
   file: "smartlit.log"
   format: "structured"
+
+# Phase 2.1: PDF cleaning configuration
+cleaner:
+  enabled: true
+  watermark_level: 0
+  remove_metadata: true
+  output_dir: "cleaned_output"
+  rotation_correction: true
+  border_cropping: true
+  blank_page_removal: true
+  blank_page_image_threshold: 0.03
+  border_crop_margin: 0.05
+  border_dark_threshold: 0.90
+  custom_password_dict: null
+
+# Phase 2.1: Post-conversion quality validation
+validation:
+  enabled: true
+  min_pages: 1
+  min_file_size_kb: 10
+  text_sample_count: 3
+  min_printable_ratio: 0.8
+
+# Phase 2.1: Conversion report
+report:
+  enabled: true
+  output_dir: "conversion_reports"
+  save_individual: true
+  save_summary: true
+
+# Phase 2.2: Image to PDF conversion
+image_converter:
+  enabled: true
+  ocr_enabled: true
+  ocr_language: "chi_sim+eng"
+  supported_formats:
+    - ".jpg"
+    - ".jpeg"
+    - ".png"
+    - ".tiff"
+    - ".tif"
+    - ".bmp"
+
+# Phase 2.2: Unified import hub
+import_hub:
+  enabled: true
+  import_dir: "~/Documents/\u6587\u732e\u5bfc\u5165"
+  auto_scan: true
+  supported_export_formats:
+    - ".ris"
+    - ".bib"
+    - ".xml"
+    - ".csv"
+    - ".enw"

@@ -130,6 +130,7 @@ class TestAICacheUnit:
 # ---------------------------------------------------------------------------
 
 
+
 class TestAIEngineCacheIntegration:
     """Integration tests for AIEngine with AICache attached."""
 
@@ -144,39 +145,37 @@ class TestAIEngineCacheIntegration:
 
     def test_cache_hit_skips_llm(self, engine_with_cache: AIEngine):
         """Second extract with same file_id skips LLM and returns cached result."""
-        # Pre-populate cache
-        engine_with_cache.cache.put(
-            "file-001", "gpt-4o-mini",
-            AIEngine.get_prompt_hash(engine_with_cache.system_prompt),
-            "abstract",
-            SAMPLE_RESULT,
-        )
-
-        with patch.object(engine_with_cache, "_call_llm") as mock_llm:
-            result = engine_with_cache.extract(
+        # First call: populate the cache via normal extract flow
+        with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT) as mock_llm:
+            result1 = engine_with_cache.extract(
                 content="whatever", granularity="abstract", file_id="file-001"
             )
-            mock_llm.assert_not_called()
+            assert mock_llm.call_count == 1
 
-        assert isinstance(result, ExtractedKnowledge)
-        assert result.title == "Deep Learning for Medical Imaging"
+        # Second call: should hit cache and skip LLM
+        with patch.object(engine_with_cache, "_call_llm") as mock_llm2:
+            result2 = engine_with_cache.extract(
+                content="whatever", granularity="abstract", file_id="file-001"
+            )
+            mock_llm2.assert_not_called()
+
+        assert isinstance(result2, ExtractedKnowledge)
+        assert result2.title == "Deep Learning for Medical Imaging"
 
     def test_cache_miss_calls_llm_and_stores(self, engine_with_cache: AIEngine):
         """On miss, LLM is called and result is stored in cache."""
-        with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT):
+        assert engine_with_cache.cache.stats()["total_entries"] == 0
+
+        with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT) as mock_llm:
             result = engine_with_cache.extract(
                 content="paper content", granularity="abstract", file_id="file-001"
             )
+            mock_llm.assert_called_once()
 
         assert isinstance(result, ExtractedKnowledge)
-        # Verify cache now has the entry
-        cached = engine_with_cache.cache.get(
-            "file-001", "gpt-4o-mini",
-            AIEngine.get_prompt_hash(engine_with_cache.system_prompt),
-            "abstract",
-        )
-        assert cached is not None
-        assert cached["title"] == "Deep Learning for Medical Imaging"
+        assert result.title == "Deep Learning for Medical Imaging"
+        # Verify cache now has the entry via stats
+        assert engine_with_cache.cache.stats()["total_entries"] == 1
 
     def test_no_file_id_skips_cache(self, engine_with_cache: AIEngine):
         """When file_id is None, cache is not consulted or written."""

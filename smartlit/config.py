@@ -1,10 +1,18 @@
-﻿"""Configuration system for SmartLit."""
+"""Configuration system for SmartLit (Task 28 + Phase 2.1 enhanced).
 
+Supports environment variable overrides, multi-environment profiles,
+and validation rules.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field as datafield
+
+import os
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ScanConfig(BaseModel):
@@ -12,7 +20,7 @@ class ScanConfig(BaseModel):
 
     scan_dir: str = "~/Documents/文献库"
     file_extensions: list[str] = Field(
-        default_factory=lambda: [".pdf", ".caj", ".nh", ".kdh", ".docx"]
+        default_factory=lambda: [".pdf", ".caj", ".nh", ".kdh", ".docx", ".wd", ".vip"]
     )
     ignore_patterns: list[str] = Field(
         default_factory=lambda: ["*.tmp", ".*", "~*"]
@@ -32,18 +40,11 @@ class AIConfig(BaseModel):
     max_concurrent: int = 5
     temperature: float = 0.1
     cache_enabled: bool = True
+    default_template: str = "default"
 
 
 class MinerUConfig(BaseModel):
-    """MinerU document parser configuration.
-
-    Backend modes:
-      - "cloud_agent": MinerU Agent API (no token, 10MB/20 pages)
-      - "cloud_v4":    MinerU v4 API (token required, 200MB/200 pages)
-      - "local_cli":   Local MinerU CLI via subprocess (requires `magic-pdf` in PATH)
-      - "local_python": Local MinerU Python API (requires `magic-pdf` package)
-      - "markitdown":   Microsoft markitdown library (requires `markitdown` package)
-    """
+    """MinerU document parser configuration."""
 
     enabled: bool = True
     backend: Literal["cloud_agent", "cloud_v4", "local_cli", "local_python", "markitdown"] = "cloud_agent"
@@ -52,9 +53,8 @@ class MinerUConfig(BaseModel):
     extract_tables: bool = True
     memory_limit_mb: int = 2048
 
-    # Cloud API settings
     api_token: Optional[str] = None
-    api_token_env: str = "MINERU_API_TOKEN"  # env var name for token
+    api_token_env: str = "MINERU_API_TOKEN"
     api_base_url: str = "https://mineru.net/api"
     model_version: Literal["pipeline", "vlm", "MinerU-HTML"] = "vlm"
     language: str = "ch"
@@ -63,7 +63,6 @@ class MinerUConfig(BaseModel):
     enable_ocr: bool = False
     enable_formula: bool = True
 
-    # Local settings
     local_cli_path: str = "magic-pdf"
     local_backend: Literal["pipeline", "vlm"] = "pipeline"
 
@@ -77,6 +76,8 @@ class ObsidianConfig(BaseModel):
     link_style: Literal["wiki", "markdown"] = "wiki"
     add_frontmatter: bool = True
     add_source_link: bool = True
+    template_dir: str | None = None
+    update_existing: bool = False
 
 
 class DatabaseConfig(BaseModel):
@@ -94,30 +95,91 @@ class LoggingConfig(BaseModel):
 
 
 class CleanerConfig(BaseModel):
-    """PDF cleaner configuration."""
+    """PDF cleaner configuration (Phase 2.1 enhanced)."""
 
     enabled: bool = True
-    watermark_level: int = 0  # 0=safest, 1=selective, 2=aggressive
+    watermark_level: int = 0
     remove_metadata: bool = True
     output_dir: str = "cleaned_output"
+    # Phase 2.1 T1.2: new cleaning features
+    rotation_correction: bool = True
+    border_cropping: bool = True
+    blank_page_removal: bool = True
+    blank_page_image_threshold: float = 0.03
+    border_crop_margin: float = 0.05
+    border_dark_threshold: float = 0.90
+    # Phase 2.1 T1.3: password handling
+    custom_password_dict: str | None = None
 
 
 class ConverterConfig(BaseModel):
     """Format converter configuration."""
 
     enabled: bool = True
-    libreoffice_path: Optional[str] = None  # optional explicit path
+    libreoffice_path: Optional[str] = None
     output_dir: str = "converted_output"
-    fallback_to_stub: bool = True  # Tier 3: create stub PDF
+    fallback_to_stub: bool = True
 
+
+class ValidationConfig(BaseModel):
+    """Post-conversion quality validation configuration (Phase 2.1 T1.1)."""
+
+    enabled: bool = True
+    min_pages: int = 1
+    min_file_size_kb: int = 10
+    text_sample_count: int = 3
+    min_printable_ratio: float = 0.8
+
+
+class ReportConfig(BaseModel):
+    """Conversion report configuration (Phase 2.1 T1.4)."""
+
+    enabled: bool = True
+    output_dir: str = "conversion_reports"
+    save_individual: bool = True
+    save_summary: bool = True
+
+
+
+
+
+class ImageConverterConfig(BaseModel):
+    """Image-to-PDF converter configuration (Phase 2.2 T2.3)."""
+
+    enabled: bool = True
+    ocr_enabled: bool = True
+    ocr_language: str = "chi_sim+eng"
+    supported_formats: list[str] = Field(
+        default_factory=lambda: [".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp"]
+    )
+
+
+class ImportHubConfig(BaseModel):
+    """Unified import hub configuration (Phase 2.2 T2.7)."""
+
+    enabled: bool = True
+    import_dir: str = "~/Documents/\u6587\u732e\u5bfc\u5165"
+    auto_scan: bool = True
+    supported_export_formats: list[str] = Field(
+        default_factory=lambda: [".ris", ".bib", ".xml", ".csv", ".enw"]
+    )
 
 class ZoteroConfig(BaseModel):
     """Zotero connector configuration."""
 
-    enabled: bool = False  # opt-in, since Zotero may not be installed
-    db_path: Optional[str] = None  # explicit path override
-    storage_path: Optional[str] = None  # Zotero storage directory override
+    enabled: bool = False
+    db_path: Optional[str] = None
+    storage_path: Optional[str] = None
     auto_discover: bool = True
+
+
+class APIConfig(BaseModel):
+    """Web API configuration."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8000
+    auth_token: str | None = None
 
 
 class SmartLitConfig(BaseModel):
@@ -131,15 +193,167 @@ class SmartLitConfig(BaseModel):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     cleaner: CleanerConfig = Field(default_factory=CleanerConfig)
     converter: ConverterConfig = Field(default_factory=ConverterConfig)
+    validation: ValidationConfig = Field(default_factory=ValidationConfig)
+    report: ReportConfig = Field(default_factory=ReportConfig)
+    image_converter: ImageConverterConfig = Field(default_factory=ImageConverterConfig)
+    import_hub: ImportHubConfig = Field(default_factory=ImportHubConfig)
     zotero: ZoteroConfig = Field(default_factory=ZoteroConfig)
+    api: APIConfig = Field(default_factory=APIConfig)
+
+    @model_validator(mode="after")
+    def _apply_env_overrides(self) -> "SmartLitConfig":
+        """Apply environment variable overrides after loading."""
+        _apply_env(self)
+        return self
 
 
-def load_config(path: Path | str = "config.default.yaml") -> SmartLitConfig:
+# --- Environment variable mapping ---
+_ENV_MAP: dict[str, tuple[str, str]] = {
+    "SMARTLIT_AI_MODEL":        ("ai", "model"),
+    "SMARTLIT_AI_API_BASE":     ("ai", "api_base"),
+    "SMARTLIT_AI_API_KEY_ENV":  ("ai", "api_key_env"),
+    "SMARTLIT_AI_GRANULARITY":  ("ai", "default_granularity"),
+    "SMARTLIT_AI_MAX_RETRIES":  ("ai", "max_retries"),
+    "SMARTLIT_AI_TIMEOUT":      ("ai", "timeout_seconds"),
+    "SMARTLIT_AI_CONCURRENT":   ("ai", "max_concurrent"),
+    "SMARTLIT_AI_TEMPERATURE":  ("ai", "temperature"),
+    "SMARTLIT_SCAN_DIR":        ("scan", "scan_dir"),
+    "SMARTLIT_DB_PATH":         ("database", "path"),
+    "SMARTLIT_LOG_LEVEL":       ("logging", "level"),
+    "SMARTLIT_VAULT_PATH":      ("obsidian", "vault_path"),
+    "SMARTLIT_API_HOST":        ("api", "host"),
+    "SMARTLIT_API_PORT":        ("api", "port"),
+    "SMARTLIT_API_TOKEN":       ("api", "auth_token"),
+    "SMARTLIT_MINERU_BACKEND":  ("mineru", "backend"),
+    "SMARTLIT_AI_TEMPLATE":    ("ai", "default_template"),
+}
+
+
+def _cast_value(field_type: type, raw: str) -> Any:
+    """Cast a string env var value to the expected field type."""
+    if field_type is bool:
+        return raw.lower() in ("true", "1", "yes")
+    if field_type is int:
+        return int(raw)
+    if field_type is float:
+        return float(raw)
+    return raw
+
+
+def _apply_env(config: SmartLitConfig) -> None:
+    """Override config fields from environment variables."""
+    for env_var, (section, field_name) in _ENV_MAP.items():
+        raw = os.environ.get(env_var)
+        if raw is None:
+            continue
+        section_obj = getattr(config, section, None)
+        if section_obj is None:
+            continue
+        if not hasattr(section_obj, field_name):
+            continue
+        field_info = type(section_obj).model_fields.get(field_name)
+        if field_info is not None:
+            annotation = field_info.annotation
+            if hasattr(annotation, "__args__"):
+                args = [a for a in annotation.__args__ if a is not type(None)]
+                cast_type = args[0] if args else str
+            else:
+                cast_type = annotation or str
+            try:
+                value = _cast_value(cast_type, raw)
+            except (ValueError, TypeError):
+                value = raw
+        else:
+            value = raw
+        setattr(section_obj, field_name, value)
+
+
+# --- Validation ---
+
+@dataclass
+class ConfigValidationResult:
+    """Result of config validation."""
+    valid: bool = True
+    warnings: list[str] = datafield(default_factory=list)
+    errors: list[str] = datafield(default_factory=list)
+
+
+def validate_config(config: SmartLitConfig) -> ConfigValidationResult:
+    """Validate a SmartLitConfig for common issues."""
+    result = ConfigValidationResult()
+
+    if not (1 <= config.api.port <= 65535):
+        result.errors.append("API port %d is out of range (1-65535)" % config.api.port)
+        result.valid = False
+
+    if not (0.0 <= config.ai.temperature <= 2.0):
+        result.errors.append("AI temperature %s is out of range (0.0-2.0)" % config.ai.temperature)
+        result.valid = False
+
+    if config.ai.max_concurrent < 1:
+        result.errors.append("max_concurrent must be >= 1, got %d" % config.ai.max_concurrent)
+        result.valid = False
+
+    if config.ai.max_retries < 0:
+        result.errors.append("max_retries must be >= 0, got %d" % config.ai.max_retries)
+        result.valid = False
+
+    # Validation config checks
+    if config.validation.min_file_size_kb < 0:
+        result.errors.append("validation.min_file_size_kb must be >= 0")
+        result.valid = False
+
+    if not (0.0 <= config.validation.min_printable_ratio <= 1.0):
+        result.errors.append("validation.min_printable_ratio must be 0.0-1.0")
+        result.valid = False
+
+    # Cleaner config checks
+    if not (0.0 <= config.cleaner.blank_page_image_threshold <= 1.0):
+        result.errors.append("cleaner.blank_page_image_threshold must be 0.0-1.0")
+        result.valid = False
+
+    scan_path = Path(config.scan.scan_dir).expanduser()
+    if not scan_path.exists():
+        result.warnings.append("Scan directory does not exist: %s" % config.scan.scan_dir)
+
+    db_path = Path(config.database.path)
+    if not db_path.parent.exists():
+        result.warnings.append("Database parent directory does not exist: %s" % db_path.parent)
+
+    return result
+
+
+# --- Multi-environment profiles ---
+
+def load_config(
+    path: Path | str = "config.default.yaml",
+    profile: str | None = None,
+) -> SmartLitConfig:
     """Load configuration from a YAML file, merging with defaults."""
     path = Path(path)
+
     if path.exists():
         with open(path, encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
     else:
         raw = {}
+
+    if profile:
+        overlay_path = path.with_name("%s.%s.yaml" % (path.stem, profile))
+        if overlay_path.exists():
+            with open(overlay_path, encoding="utf-8") as f:
+                overlay = yaml.safe_load(f) or {}
+            raw = _deep_merge(raw, overlay)
+
     return SmartLitConfig.model_validate(raw)
+
+
+def _deep_merge(base: dict, overlay: dict) -> dict:
+    """Deep-merge overlay into base (overlay wins on conflicts)."""
+    result = dict(base)
+    for key, value in overlay.items():
+        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result

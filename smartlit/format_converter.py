@@ -1,4 +1,4 @@
-﻿"""Format conversion module for SmartLit.
+"""Format conversion module for SmartLit.
 
 3-tier degradation strategy for CAJ/NH/KDH/DOCX → PDF:
   Tier 1 (Native parse): Library-based conversion
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from smartlit.config import ConverterConfig
+from smartlit.conversion_report import AnomalyLevel, ConversionReport, ConversionStatus
 from smartlit.utils.logger import setup_logger
 
 logger = setup_logger("smartlit.format_converter")
@@ -41,7 +42,7 @@ except ImportError:
 class FormatConverter:
     """Convert CAJ/NH/KDH/DOCX files to PDF using a 3-tier degradation strategy."""
 
-    SUPPORTED_FORMATS: ClassVar[set[str]] = {".caj", ".nh", ".kdh", ".docx"}
+    SUPPORTED_FORMATS: ClassVar[set[str]] = {".caj", ".nh", ".kdh", ".docx", ".wd", ".vip"}
 
     def __init__(self, config: ConverterConfig | None = None) -> None:
         self.config = config or ConverterConfig()
@@ -115,9 +116,60 @@ class FormatConverter:
                 return self._convert_caj_native(file_path, output_path)
             if ext in (".nh", ".kdh"):
                 return self._convert_rare_native(file_path, output_path, ext)
+            if ext in (".wd", ".vip"):
+                return self._convert_proprietary_native(file_path, output_path, ext)
         except Exception:
             logger.debug("Tier 1 native conversion failed for %s", file_path, exc_info=True)
         return None
+
+    def _convert_proprietary_native(
+        self, file_path: Path, output_path: Path, ext: str
+    ) -> Path | None:
+        """Handle proprietary formats (.wd/.vip) with user guidance."""
+        source_name = "Wanfang" if ext == ".wd" else "Weipu"
+        guide_url = (
+            "https://www.wanfangdata.com.cn" if ext == ".wd"
+            else "https://www.cqvip.com"
+        )
+        logger.info(
+            "Proprietary format %s detected (%s). "
+            "No native parser available. Tier 2 (LibreOffice) will be tried next.",
+            ext, source_name,
+        )
+        logger.info(
+            "Recommended: Export RIS/BibTeX from %s and place in scan directory.", guide_url,
+        )
+        # Return None to fall through to Tier 2
+        return None
+
+    def create_guidance_report(
+        self,
+        file_path: Path,
+        ext: str,
+        report: ConversionReport | None = None,
+    ) -> ConversionReport:
+        """Create a conversion report with NEEDS_MANUAL guidance for proprietary formats."""
+        from smartlit.conversion_report import ConversionReport as CR
+        if report is None:
+            report = CR(
+                file_id=str(file_path.stem),
+                original_path=str(file_path),
+                original_format=ext,
+            )
+        source_name = "Wanfang" if ext == ".wd" else "Weipu"
+        guide_url = (
+            "https://www.wanfangdata.com.cn" if ext == ".wd"
+            else "https://www.cqvip.com"
+        )
+        report.conversion_status = ConversionStatus.NEEDS_MANUAL
+        report.add_anomaly(
+            AnomalyLevel.INFO,
+            "conversion",
+            f"{ext} is a proprietary {source_name} format with no native parser. "
+            f"Please export RIS/BibTeX from {guide_url} and place in scan directory.",
+            {"source": source_name, "format": ext, "guide_url": guide_url},
+        )
+        return report
 
     def _convert_docx_native(
         self, file_path: Path, output_path: Path

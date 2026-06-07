@@ -13,7 +13,7 @@ class Database:
 
     def __init__(self, db_path: str = "smartlit.db") -> None:
         """Create SQLite connection, enable row_factory, init tables."""
-        self._conn = sqlite3.connect(db_path)
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_tables()
 
@@ -151,6 +151,35 @@ class Database:
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
+
+    def get_failed_records(self) -> list[LiteratureRecord]:
+        """Retrieve all records with status 'failed'."""
+        cursor = self._conn.execute(
+            "SELECT * FROM records WHERE status = ?",
+            (ProcessingStatus.FAILED.value,),
+        )
+        return [self._row_to_record(row) for row in cursor.fetchall()]
+
+    def get_records_by_status(self, status: ProcessingStatus) -> list[LiteratureRecord]:
+        """Retrieve all records with the given status."""
+        cursor = self._conn.execute(
+            "SELECT * FROM records WHERE status = ?",
+            (status.value,),
+        )
+        return [self._row_to_record(row) for row in cursor.fetchall()]
+
+    def get_all_records(self) -> list[LiteratureRecord]:
+        """Retrieve all records."""
+        cursor = self._conn.execute("SELECT * FROM records ORDER BY created_at DESC")
+        return [self._row_to_record(row) for row in cursor.fetchall()]
+
+    def get_status_counts(self) -> dict[str, int]:
+        """Return counts grouped by status."""
+        cursor = self._conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM records GROUP BY status"
+        )
+        return {row["status"]: row["cnt"] for row in cursor.fetchall()}
     def close(self) -> None:
         """Close the database connection."""
         self._conn.close()
+
