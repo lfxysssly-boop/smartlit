@@ -1,4 +1,4 @@
-# SmartLit default configuration
+﻿# SmartLit default configuration
 
 scan:
   scan_dir: "~/Documents/文献库"
@@ -27,10 +27,32 @@ ai:
 
 mineru:
   enabled: true
+  # Backend options:
+  #   cloud_agent  - MinerU Agent API (no token, 10MB/20 pages)
+  #   cloud_v4     - MinerU v4 API (token required, 200MB/200 pages)
+  #   local_cli    - Local MinerU CLI (requires magic-pdf in PATH)
+  #   local_python - Local MinerU Python API (requires magic-pdf package)
+  #   markitdown   - Microsoft markitdown library (requires markitdown package)
+  backend: "cloud_agent"
   output_format: "markdown"
   extract_images: true
   extract_tables: true
   memory_limit_mb: 2048
+
+  # Cloud API settings
+  api_token: null                    # or set MINERU_API_TOKEN env var
+  api_token_env: "MINERU_API_TOKEN"
+  api_base_url: "https://mineru.net/api"
+  model_version: "vlm"              # pipeline | vlm | MinerU-HTML (v4 only)
+  language: "ch"                    # ch | en | japan | korean | ...
+  poll_timeout: 300
+  poll_interval: 5
+  enable_ocr: false
+  enable_formula: true
+
+  # Local settings
+  local_cli_path: "magic-pdf"       # CLI command name or full path
+  local_backend: "pipeline"         # pipeline | vlm
 
 obsidian:
   vault_path: "~/Documents/ObsidianVault"

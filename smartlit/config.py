@@ -35,13 +35,37 @@ class AIConfig(BaseModel):
 
 
 class MinerUConfig(BaseModel):
-    """MinerU document parser configuration."""
+    """MinerU document parser configuration.
+
+    Backend modes:
+      - "cloud_agent": MinerU Agent API (no token, 10MB/20 pages)
+      - "cloud_v4":    MinerU v4 API (token required, 200MB/200 pages)
+      - "local_cli":   Local MinerU CLI via subprocess (requires `magic-pdf` in PATH)
+      - "local_python": Local MinerU Python API (requires `magic-pdf` package)
+      - "markitdown":   Microsoft markitdown library (requires `markitdown` package)
+    """
 
     enabled: bool = True
+    backend: Literal["cloud_agent", "cloud_v4", "local_cli", "local_python", "markitdown"] = "cloud_agent"
     output_format: Literal["markdown", "json", "text"] = "markdown"
     extract_images: bool = True
     extract_tables: bool = True
     memory_limit_mb: int = 2048
+
+    # Cloud API settings
+    api_token: Optional[str] = None
+    api_token_env: str = "MINERU_API_TOKEN"  # env var name for token
+    api_base_url: str = "https://mineru.net/api"
+    model_version: Literal["pipeline", "vlm", "MinerU-HTML"] = "vlm"
+    language: str = "ch"
+    poll_timeout: int = 300
+    poll_interval: int = 5
+    enable_ocr: bool = False
+    enable_formula: bool = True
+
+    # Local settings
+    local_cli_path: str = "magic-pdf"
+    local_backend: Literal["pipeline", "vlm"] = "pipeline"
 
 
 class ObsidianConfig(BaseModel):
@@ -69,6 +93,33 @@ class LoggingConfig(BaseModel):
     format: Literal["structured", "plain"] = "structured"
 
 
+class CleanerConfig(BaseModel):
+    """PDF cleaner configuration."""
+
+    enabled: bool = True
+    watermark_level: int = 0  # 0=safest, 1=selective, 2=aggressive
+    remove_metadata: bool = True
+    output_dir: str = "cleaned_output"
+
+
+class ConverterConfig(BaseModel):
+    """Format converter configuration."""
+
+    enabled: bool = True
+    libreoffice_path: Optional[str] = None  # optional explicit path
+    output_dir: str = "converted_output"
+    fallback_to_stub: bool = True  # Tier 3: create stub PDF
+
+
+class ZoteroConfig(BaseModel):
+    """Zotero connector configuration."""
+
+    enabled: bool = False  # opt-in, since Zotero may not be installed
+    db_path: Optional[str] = None  # explicit path override
+    storage_path: Optional[str] = None  # Zotero storage directory override
+    auto_discover: bool = True
+
+
 class SmartLitConfig(BaseModel):
     """Root configuration for SmartLit."""
 
@@ -78,6 +129,9 @@ class SmartLitConfig(BaseModel):
     obsidian: ObsidianConfig = Field(default_factory=ObsidianConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    cleaner: CleanerConfig = Field(default_factory=CleanerConfig)
+    converter: ConverterConfig = Field(default_factory=ConverterConfig)
+    zotero: ZoteroConfig = Field(default_factory=ZoteroConfig)
 
 
 def load_config(path: Path | str = "config.default.yaml") -> SmartLitConfig:

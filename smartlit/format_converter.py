@@ -1,0 +1,278 @@
+﻿"""Format conversion module for SmartLit.
+
+3-tier degradation strategy for CAJ/NH/KDH/DOCX → PDF:
+  Tier 1 (Native parse): Library-based conversion
+  Tier 2 (Virtual print): Shell out to LibreOffice
+  Tier 3 (Manual tag):    Create stub PDF with metadata
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+from typing import ClassVar
+
+from smartlit.config import ConverterConfig
+from smartlit.utils.logger import setup_logger
+
+logger = setup_logger("smartlit.format_converter")
+
+# Optional library imports
+try:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas as rl_canvas
+
+    HAS_REPORTLAB = True
+except ImportError:
+    A4 = (595.27, 841.89)
+    rl_canvas = None
+    HAS_REPORTLAB = False
+
+try:
+    from docx import Document as DocxDocument
+
+    HAS_PYTHON_DOCX = True
+except ImportError:
+    DocxDocument = None
+    HAS_PYTHON_DOCX = False
+
+
+class FormatConverter:
+    """Convert CAJ/NH/KDH/DOCX files to PDF using a 3-tier degradation strategy."""
+
+    SUPPORTED_FORMATS: ClassVar[set[str]] = {".caj", ".nh", ".kdh", ".docx"}
+
+    def __init__(self, config: ConverterConfig | None = None) -> None:
+        self.config = config or ConverterConfig()
+        self.output_dir = Path(self.config.output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def can_convert(self, format: str) -> bool:
+        """Return True if *format* (e.g. '.docx') is a supported conversion source."""
+        return format.lower() in self.SUPPORTED_FORMATS
+
+    def convert(self, file_path: Path) -> Path | None:
+        """Convert *file_path* to PDF and return the output path, or ``None`` on failure.
+
+        Each tier is tried in order.  The method returns as soon as one succeeds.
+        """
+        file_path = Path(file_path)
+        ext = file_path.suffix.lower()
+
+        if not self.can_convert(ext):
+            logger.warning("Unsupported format for conversion: %s", ext)
+            return None
+
+        if not file_path.exists():
+            logger.error("File not found: %s", file_path)
+            return None
+
+        if not self.config.enabled:
+            logger.info("Format conversion is disabled")
+            return None
+
+        output_path = self.output_dir / f"{file_path.stem}.pdf"
+
+        # Tier 1 – Native parse
+        result = self._tier1_native(file_path, output_path, ext)
+        if result is not None:
+            logger.info("Tier 1 (native) succeeded for %s → %s", file_path, result)
+            return result
+
+        # Tier 2 – Virtual print (LibreOffice)
+        result = self._tier2_libreoffice(file_path, output_path)
+        if result is not None:
+            logger.info("Tier 2 (LibreOffice) succeeded for %s → %s", file_path, result)
+            return result
+
+        # Tier 3 – Stub PDF
+        if self.config.fallback_to_stub:
+            result = self._tier3_stub(file_path, output_path, ext)
+            if result is not None:
+                logger.info("Tier 3 (stub) created for %s → %s", file_path, result)
+                return result
+
+        logger.error("All conversion tiers failed for %s", file_path)
+        return None
+
+    # ------------------------------------------------------------------
+    # Tier 1 – Native library conversion
+    # ------------------------------------------------------------------
+
+    def _tier1_native(
+        self, file_path: Path, output_path: Path, ext: str
+    ) -> Path | None:
+        """Attempt conversion using Python libraries."""
+        try:
+            if ext == ".docx":
+                return self._convert_docx_native(file_path, output_path)
+            if ext == ".caj":
+                return self._convert_caj_native(file_path, output_path)
+            if ext in (".nh", ".kdh"):
+                return self._convert_rare_native(file_path, output_path, ext)
+        except Exception:
+            logger.debug("Tier 1 native conversion failed for %s", file_path, exc_info=True)
+        return None
+
+    def _convert_docx_native(
+        self, file_path: Path, output_path: Path
+    ) -> Path | None:
+        """DOCX → PDF via python-docx + reportlab."""
+        if not (HAS_PYTHON_DOCX and HAS_REPORTLAB):
+            logger.debug("python-docx or reportlab not available for native DOCX conversion")
+            return None
+
+        try:
+            doc = DocxDocument(str(file_path))
+            c = rl_canvas.Canvas(str(output_path), pagesize=A4)
+            width, height = A4
+            y = height - 40  # start near top
+
+            for para in doc.paragraphs:
+                text = para.text.strip()
+                if not text:
+                    y -= 12
+                    continue
+                # Simple text rendering
+                c.setFont("Helvetica", 10)
+                # Word-wrap roughly
+                max_chars = int(width / 5.5)
+                while text:
+                    line = text[:max_chars]
+                    text = text[max_chars:]
+                    if y < 40:
+                        c.showPage()
+                        y = height - 40
+                    c.drawString(40, y, line)
+                    y -= 14
+
+            c.save()
+            return output_path
+        except Exception:
+            logger.debug("DOCX native conversion error", exc_info=True)
+            return None
+
+    def _convert_caj_native(
+        self, file_path: Path, output_path: Path
+    ) -> Path | None:
+        """CAJ → PDF via cnki-tools or similar (placeholder)."""
+        # No reliable open-source CAJ parser exists; this is a known limitation.
+        logger.debug("No native CAJ parser available")
+        return None
+
+    def _convert_rare_native(
+        self, file_path: Path, output_path: Path, ext: str
+    ) -> Path | None:
+        """NH/KDH → PDF (very rare formats, no reliable parser)."""
+        logger.debug("No native parser available for %s files", ext)
+        return None
+
+    # ------------------------------------------------------------------
+    # Tier 2 – LibreOffice headless conversion
+    # ------------------------------------------------------------------
+
+    def _tier2_libreoffice(
+        self, file_path: Path, output_path: Path
+    ) -> Path | None:
+        """Shell out to LibreOffice for conversion."""
+        lo_path = self._find_libreoffice()
+        if lo_path is None:
+            logger.debug("LibreOffice not found, skipping Tier 2")
+            return None
+
+        try:
+            cmd = [
+                str(lo_path),
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(self.output_dir),
+                str(file_path),
+            ]
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=120,
+                check=False,
+            )
+            if result.returncode == 0 and output_path.exists():
+                return output_path
+            logger.debug(
+                "LibreOffice conversion failed (rc=%d): %s",
+                result.returncode,
+                result.stderr.decode(errors="replace"),
+            )
+        except FileNotFoundError:
+            logger.debug("LibreOffice binary not found at %s", lo_path)
+        except subprocess.TimeoutExpired:
+            logger.warning("LibreOffice conversion timed out for %s", file_path)
+        except Exception:
+            logger.debug("LibreOffice conversion error", exc_info=True)
+        return None
+
+    def _find_libreoffice(self) -> Path | None:
+        """Locate the LibreOffice binary."""
+        if self.config.libreoffice_path:
+            p = Path(self.config.libreoffice_path)
+            if p.exists():
+                return p
+            logger.warning("Configured LibreOffice path not found: %s", p)
+            return None
+
+        # Try common names
+        for name in ("libreoffice", "soffice"):
+            found = shutil.which(name)
+            if found:
+                return Path(found)
+        return None
+
+    # ------------------------------------------------------------------
+    # Tier 3 – Stub PDF
+    # ------------------------------------------------------------------
+
+    def _tier3_stub(
+        self, file_path: Path, output_path: Path, ext: str
+    ) -> Path | None:
+        """Create a minimal stub PDF indicating manual conversion is needed."""
+        if not HAS_REPORTLAB:
+            logger.warning(
+                "reportlab not available – cannot create stub PDF for %s", file_path
+            )
+            return None
+
+        try:
+            c = rl_canvas.Canvas(str(output_path), pagesize=A4)
+            width, height = A4
+
+            c.setFont("Helvetica-Bold", 16)
+            c.drawString(72, height - 72, "Manual Conversion Required")
+
+            c.setFont("Helvetica", 11)
+            y = height - 110
+            lines = [
+                f"Original file: {file_path.name}",
+                f"Format: {ext}",
+                "",
+                "This file could not be automatically converted to PDF.",
+                "Please convert it manually and replace this stub.",
+                "",
+                "Possible actions:",
+                "  1. Open in the native application and 'Print to PDF'",
+                "  2. Use an online conversion service",
+                "  3. Install LibreOffice for automatic conversion",
+            ]
+            for line in lines:
+                c.drawString(72, y, line)
+                y -= 16
+
+            c.save()
+            return output_path
+        except Exception:
+            logger.debug("Stub PDF creation failed", exc_info=True)
+            return None

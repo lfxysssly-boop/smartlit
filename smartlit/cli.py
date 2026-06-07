@@ -1,6 +1,8 @@
 ﻿"""SmartLit CLI — command-line interface for the academic literature processing system."""
 from __future__ import annotations
 
+import time
+
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -82,6 +84,38 @@ def init(output_path: str = typer.Option("config.yaml", "--output", "-o")):
         console.print(f"[green]配置文件已生成: {output_path}[/green]")
     else:
         console.print("[red]未找到默认配置模板[/red]")
+
+
+@app.command()
+def watch(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c", help="配置文件路径"),
+    scan_dir: str | None = typer.Option(None, "--scan-dir", "-s", help="覆盖配置中的扫描目录"),
+):
+    """启动文件监控模式，自动处理新文件"""
+    from smartlit.watcher import FileWatcher
+
+    config = load_config(config_path)
+    if scan_dir:
+        config.scan.scan_dir = scan_dir
+    config.scan.watch_mode = True
+
+    pipeline = Pipeline(config=config)
+    watcher = FileWatcher(config=config, pipeline=pipeline)
+
+    console.print("[bold green]SmartLit 文件监控已启动[/bold green]")
+    console.print(f"  监控目录: {config.scan.scan_dir}")
+    console.print(f"  文件类型: {', '.join(config.scan.file_extensions)}")
+    console.print("  按 Ctrl+C 停止监控")
+
+    watcher.start()
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        watcher.stop()
+        console.print("[bold yellow]SmartLit 文件监控已停止[/bold yellow]")
 
 
 if __name__ == "__main__":

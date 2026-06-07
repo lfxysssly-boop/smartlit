@@ -9,3 +9,8 @@ smartlit.db
 smartlit.log
 .venv/
 venv/
+test_output/
+parsed_output/
+cleaned_output/
+converted_output/
+zotero_export.bib

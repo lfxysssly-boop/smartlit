@@ -58,6 +58,18 @@ class Pipeline:
         self.pdf_processor = PDFProcessor(
             output_dir=output_dir,
             memory_limit_mb=self.config.mineru.memory_limit_mb,
+            backend=self.config.mineru.backend,
+            api_token=self.config.mineru.api_token,
+            api_token_env=self.config.mineru.api_token_env,
+            api_base_url=self.config.mineru.api_base_url,
+            model_version=self.config.mineru.model_version,
+            language=self.config.mineru.language,
+            poll_timeout=self.config.mineru.poll_timeout,
+            poll_interval=self.config.mineru.poll_interval,
+            enable_ocr=self.config.mineru.enable_ocr,
+            enable_formula=self.config.mineru.enable_formula,
+            local_cli_path=self.config.mineru.local_cli_path,
+            local_backend=self.config.mineru.local_backend,
         )
         self.ai_engine = AIEngine(
             model=self.config.ai.model,
