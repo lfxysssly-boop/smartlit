@@ -24,6 +24,7 @@ from smartlit.conversion_report import (
 from smartlit.db import Database
 from smartlit.format_converter import FormatConverter
 from smartlit.image_converter import ImageConverter
+from smartlit.language_detector import LanguageDetector
 from smartlit.models import LiteratureRecord, ProcessingStatus
 from smartlit.obsidian_output import ObsidianWriter
 from smartlit.pdf_cleaner import PDFCleaner
@@ -102,7 +103,13 @@ class Pipeline:
             enable_formula=self.config.mineru.enable_formula,
             local_cli_path=self.config.mineru.local_cli_path,
             local_backend=self.config.mineru.local_backend,
+            auto_fallback=self.config.mineru.auto_fallback,
+            preferred_backend_for_office=self.config.mineru.preferred_backend_for_office,
+            max_pages=self.config.mineru.max_pages,
+            max_file_size_mb=self.config.mineru.max_file_size_mb,
         )
+        # Phase 3: Language detector
+        self.language_detector = LanguageDetector(config=self.config.language_detector)
         self.prompt_manager = PromptManager(
             template_dir=self.config.obsidian.template_dir or "prompts"
         )
@@ -293,6 +300,17 @@ class Pipeline:
         cleaned_path = self._stage_clean(pdf_path, report, stats)
         if cleaned_path is not None:
             pdf_path = cleaned_path
+
+        # --- Stage 3.5: Language/OCR detection (Phase 3) ---
+        detection = self.language_detector.detect(pdf_path)
+        if self.config.mineru.auto_detect_language:
+            logger.info("Language detected: %s (confidence=%.2f, needs_ocr=%s)",
+                        detection.language, detection.confidence, detection.needs_ocr)
+            self.pdf_processor._converter.language = detection.language
+        if self.config.mineru.auto_detect_ocr and detection.needs_ocr:
+            logger.info("OCR auto-enabled for %s (chars_per_page=%.1f)",
+                        pdf_path.name, detection.chars_per_page)
+            self.pdf_processor._converter.enable_ocr = True
 
         # --- Stage 4: PDF parse ---
         self.db.update_status(record.file_id, ProcessingStatus.PARSING)

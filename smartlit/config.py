@@ -66,6 +66,14 @@ class MinerUConfig(BaseModel):
     local_cli_path: str = "magic-pdf"
     local_backend: Literal["pipeline", "vlm"] = "pipeline"
 
+    # Phase 3: Enhanced capabilities
+    auto_detect_language: bool = True
+    auto_detect_ocr: bool = True
+    max_pages: int = 200
+    max_file_size_mb: int = 200
+    auto_fallback: bool = True
+    preferred_backend_for_office: str = "markitdown"
+
 
 class ObsidianConfig(BaseModel):
     """Obsidian vault integration configuration."""
@@ -164,6 +172,24 @@ class ImportHubConfig(BaseModel):
         default_factory=lambda: [".ris", ".bib", ".xml", ".csv", ".enw"]
     )
 
+class LanguageDetectorConfig(BaseModel):
+    """Language and OCR detection configuration (Phase 3 T3.3)."""
+
+    enabled: bool = True
+    sample_pages: int = Field(default=3, ge=1, le=20)
+    min_chars_per_page: int = Field(default=50, ge=0)
+    min_printable_ratio: float = Field(default=0.3, ge=0.0, le=1.0)
+    default_language: str = "ch"
+
+
+class StructuredOutputConfig(BaseModel):
+    """Structured output configuration (Phase 3 T3.4)."""
+
+    enabled: bool = False
+    output_format: Literal["markdown", "json", "both"] = "markdown"
+    include_layout: bool = False
+
+
 class ZoteroConfig(BaseModel):
     """Zotero connector configuration."""
 
@@ -197,6 +223,8 @@ class SmartLitConfig(BaseModel):
     report: ReportConfig = Field(default_factory=ReportConfig)
     image_converter: ImageConverterConfig = Field(default_factory=ImageConverterConfig)
     import_hub: ImportHubConfig = Field(default_factory=ImportHubConfig)
+    language_detector: LanguageDetectorConfig = Field(default_factory=LanguageDetectorConfig)
+    structured_output: StructuredOutputConfig = Field(default_factory=StructuredOutputConfig)
     zotero: ZoteroConfig = Field(default_factory=ZoteroConfig)
     api: APIConfig = Field(default_factory=APIConfig)
 

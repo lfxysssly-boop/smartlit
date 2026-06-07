@@ -63,11 +63,18 @@ class PDFProcessor:
         enable_formula: bool = True,
         local_cli_path: str = "magic-pdf",
         local_backend: str = "pipeline",
+        # Phase 3: Enhanced params
+        auto_fallback: bool = True,
+        preferred_backend_for_office: str = "markitdown",
+        max_pages: int = 200,
+        max_file_size_mb: int = 200,
     ) -> None:
         from smartlit.markdown_converter import MarkdownConverter
 
         self.output_dir = Path(output_dir)
         self.backend = backend
+        self.max_pages = max_pages
+        self.max_file_size_mb = max_file_size_mb
 
         self._converter = MarkdownConverter(
             backend=backend,
@@ -84,11 +91,22 @@ class PDFProcessor:
             local_cli_path=local_cli_path,
             local_backend=local_backend,
             memory_limit_mb=memory_limit_mb,
+            auto_fallback=auto_fallback,
+            preferred_backend_for_office=preferred_backend_for_office,
+            max_pages=max_pages,
+            max_file_size_mb=max_file_size_mb,
         )
 
     def process(self, pdf_path: Path) -> ParseResult | None:
-        """Parse a PDF file and return a ParseResult, or None on failure."""
+        """Parse a PDF file and return a ParseResult, or None on failure.
+
+        Phase 3: Includes pre-checks for file size and page count.
+        """
         try:
+            # Phase 3: Pre-checks
+            if not self._precheck(pdf_path):
+                return None
+
             logger.info("Parsing: %s (backend=%s)", pdf_path.name, self.backend)
             result = self._converter.convert(pdf_path)
             if result is None:
@@ -123,6 +141,36 @@ class PDFProcessor:
         except Exception:
             logger.exception("Failed to process PDF: %s", pdf_path)
             return None
+
+    def _precheck(self, pdf_path: Path) -> bool:
+        """Pre-check file size and page count before conversion."""
+        # File size check
+        try:
+            size_mb = pdf_path.stat().st_size / (1024 * 1024)
+            if size_mb > self.max_file_size_mb:
+                logger.error("File too large: %.1f MB (limit: %d MB) for %s",
+                             size_mb, self.max_file_size_mb, pdf_path.name)
+                return False
+        except OSError:
+            pass
+
+        # Page count check (PDF only)
+        if pdf_path.suffix.lower() == ".pdf":
+            try:
+                import fitz
+                doc = fitz.open(str(pdf_path))
+                pages = len(doc)
+                doc.close()
+                if pages > self.max_pages:
+                    logger.error("PDF has %d pages (limit: %d) for %s",
+                                 pages, self.max_pages, pdf_path.name)
+                    return False
+            except ImportError:
+                logger.debug("PyMuPDF not available for page count check")
+            except Exception:
+                logger.debug("Could not check page count for %s", pdf_path.name)
+
+        return True
 
     # ------------------------------------------------------------------
     # Legacy API kept for backward compatibility

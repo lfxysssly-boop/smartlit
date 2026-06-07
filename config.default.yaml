@@ -45,6 +45,13 @@ mineru:
   enable_formula: true
   local_cli_path: "magic-pdf"
   local_backend: "pipeline"
+  # Phase 3: Enhanced capabilities
+  auto_detect_language: true
+  auto_detect_ocr: true
+  max_pages: 200
+  max_file_size_mb: 200
+  auto_fallback: true
+  preferred_backend_for_office: "markitdown"
 
 obsidian:
   vault_path: "~/Documents/ObsidianVault"
@@ -115,3 +122,18 @@ import_hub:
     - ".xml"
     - ".csv"
     - ".enw"
+
+
+# Phase 3: Language detection
+language_detector:
+  enabled: true
+  sample_pages: 3
+  min_chars_per_page: 50
+  min_printable_ratio: 0.3
+  default_language: "ch"
+
+# Phase 3: Structured output
+structured_output:
+  enabled: false
+  output_format: "markdown"  # markdown / json / both
+  include_layout: false

@@ -67,6 +67,12 @@ class MarkdownConverter:
         local_backend: str = "pipeline",
         # General
         memory_limit_mb: int = 2048,
+        # Phase 3: Enhanced options
+        auto_fallback: bool = True,
+        preferred_backend_for_office: str = "markitdown",
+        max_pages: int = 200,
+        max_file_size_mb: int = 200,
+        # extract_tables is always enabled for Cloud APIs
     ) -> None:
         self.backend = backend
         self.output_dir = Path(output_dir)
@@ -82,6 +88,13 @@ class MarkdownConverter:
         self.local_cli_path = local_cli_path
         self.local_backend = local_backend
         self.memory_limit_mb = memory_limit_mb
+        self.auto_fallback = auto_fallback
+        self.preferred_backend_for_office = preferred_backend_for_office
+        self.max_pages = max_pages
+        self.max_file_size_mb = max_file_size_mb
+        # Fallback chain order
+        self._fallback_chain = ["cloud_agent", "cloud_v4", "local_cli", "markitdown"]
+        self._office_extensions = {".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".html", ".htm"}
 
     # ------------------------------------------------------------------
     # Public API
@@ -89,6 +102,11 @@ class MarkdownConverter:
 
     def convert(self, file_path: Path) -> ConversionResult | None:
         """Convert a document to Markdown using the configured backend.
+
+        Phase 3 enhancements:
+        - Office format auto-routing to preferred backend
+        - Pre-checks (file size, page count)
+        - Auto-fallback chain on failure
 
         Returns a ``ConversionResult`` or ``None`` on failure.
         """
@@ -101,10 +119,26 @@ class MarkdownConverter:
         if ext not in self.SUPPORTED_EXTENSIONS:
             logger.warning("Unsupported extension %s for %s", ext, file_path.name)
 
+        # Phase 3: Pre-check file size
+        if not self._precheck_file_size(file_path):
+            return None
+
+        # Phase 3: Choose effective backend
+        effective_backend = self._choose_backend(ext)
+
         try:
-            logger.info("Converting %s (backend=%s)", file_path.name, self.backend)
-            result = self._dispatch(file_path)
+            logger.info("Converting %s (backend=%s)", file_path.name, effective_backend)
+            result = self._dispatch_with_backend(file_path, effective_backend)
+
+            # Phase 3: Auto-fallback on failure
+            if result is None and self.auto_fallback:
+                result = self._try_fallback(file_path, effective_backend)
+
             if result is not None:
+                # Phase 3: Extract tables from Markdown if none found
+                if not result.tables and result.markdown:
+                    result.tables = self._extract_tables_from_markdown(result.markdown)
+
                 # Persist output
                 md_path = self.output_dir / f"{file_path.stem}.md"
                 md_path.write_text(result.markdown, encoding="utf-8")
@@ -113,6 +147,9 @@ class MarkdownConverter:
             return result
         except Exception:
             logger.exception("Conversion failed: %s", file_path)
+            # Phase 3: Try fallback on exception
+            if self.auto_fallback:
+                return self._try_fallback(file_path, effective_backend)
             return None
 
     # ------------------------------------------------------------------
@@ -132,6 +169,96 @@ class MarkdownConverter:
         if handler is None:
             raise ValueError(f"Unknown backend: {self.backend}")
         return handler(file_path)
+
+    def _dispatch_with_backend(self, file_path: Path, backend: str) -> ConversionResult | None:
+        """Route to a specific backend (for fallback support)."""
+        dispatch = {
+            "cloud_agent": self._convert_cloud_agent,
+            "cloud_v4": self._convert_cloud_v4,
+            "local_cli": self._convert_local_cli,
+            "local_python": self._convert_local_python,
+            "markitdown": self._convert_markitdown,
+        }
+        handler = dispatch.get(backend)
+        if handler is None:
+            raise ValueError(f"Unknown backend: {backend}")
+        return handler(file_path)
+
+    # ------------------------------------------------------------------
+    # Phase 3: Pre-checks and routing
+    # ------------------------------------------------------------------
+
+    def _choose_backend(self, ext: str) -> str:
+        """Choose the effective backend based on file extension and config."""
+        if ext in self._office_extensions and self.preferred_backend_for_office:
+            logger.info("Office format detected (%s), using %s backend", ext, self.preferred_backend_for_office)
+            return self.preferred_backend_for_office
+        return self.backend
+
+    def _precheck_file_size(self, file_path: Path) -> bool:
+        """Check if file size is within limits."""
+        size_mb = file_path.stat().st_size / (1024 * 1024)
+        if size_mb > self.max_file_size_mb:
+            logger.error("File too large: %.1f MB (limit: %d MB)", size_mb, self.max_file_size_mb)
+            return False
+        return True
+
+    def _precheck_page_count(self, file_path: Path) -> bool:
+        """Check if page count is within limits (PDF only)."""
+        if file_path.suffix.lower() != ".pdf":
+            return True
+        try:
+            import fitz
+            doc = fitz.open(str(file_path))
+            pages = len(doc)
+            doc.close()
+            if pages > self.max_pages:
+                logger.error("PDF has %d pages (limit: %d)", pages, self.max_pages)
+                return False
+            return True
+        except ImportError:
+            logger.debug("PyMuPDF not available for page count check")
+            return True
+        except Exception:
+            logger.debug("Could not check page count for %s", file_path)
+            return True
+
+    def _try_fallback(self, file_path: Path, failed_backend: str) -> ConversionResult | None:
+        """Try remaining backends in the fallback chain."""
+        try:
+            idx = self._fallback_chain.index(failed_backend)
+        except ValueError:
+            idx = -1
+
+        for i in range(idx + 1, len(self._fallback_chain)):
+            next_backend = self._fallback_chain[i]
+            if next_backend == failed_backend:
+                continue
+            try:
+                logger.info("Fallback: trying %s for %s", next_backend, file_path.name)
+                result = self._dispatch_with_backend(file_path, next_backend)
+                if result is not None:
+                    result.metadata["fallback_from"] = failed_backend
+                    result.metadata["fallback_to"] = next_backend
+                    logger.info("Fallback succeeded: %s -> %s", failed_backend, next_backend)
+                    return result
+            except Exception:
+                logger.debug("Fallback %s also failed for %s", next_backend, file_path.name)
+                continue
+
+        logger.warning("All fallback backends exhausted for %s", file_path.name)
+        return None
+
+    @staticmethod
+    def _extract_tables_from_markdown(markdown: str) -> list[dict[str, Any]]:
+        """Extract Markdown tables and convert to structured dicts."""
+        from smartlit.structured_output import MarkdownTableParser
+        parser = MarkdownTableParser()
+        tables = parser.parse_tables(markdown)
+        return [
+            {"headers": t.headers, "rows": t.rows, "source": "markdown"}
+            for t in tables
+        ]
 
     # ------------------------------------------------------------------
     # MinerU Cloud Agent API (no token)
@@ -443,9 +570,13 @@ class MarkdownConverter:
 
         md_content = result.text_content if hasattr(result, "text_content") else str(result)
 
+        # Phase 3: Extract tables from Markdown output
+        tables = self._extract_tables_from_markdown(md_content)
+
         return ConversionResult(
             markdown=md_content,
             metadata={"backend": "markitdown", "source": str(file_path)},
+            tables=tables,
         )
 
     # ------------------------------------------------------------------
