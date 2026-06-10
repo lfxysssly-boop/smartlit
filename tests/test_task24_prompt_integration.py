@@ -163,7 +163,7 @@ class TestAIEngineTemplateIntegration:
                     with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test"}):
                         engine.extract(
                             content="Paper content here",
-                            granularity="abstract",
+                            granularity="minimal",
                             file_path="clinical_study.pdf",
                             title="Clinical Trial on Drug X",
                         )
@@ -187,7 +187,7 @@ class TestAIEngineTemplateIntegration:
                     with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test"}):
                         engine.extract(
                             content="Paper content here",
-                            granularity="abstract",
+                            granularity="minimal",
                             title="My Test Paper",
                             authors=["Smith, J."],
                             year=2024,
@@ -214,7 +214,7 @@ class TestAIEngineTemplateIntegration:
                     with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test"}):
                         engine.extract(
                             content="Content",
-                            granularity="abstract",
+                            granularity="minimal",
                             custom_prompt="Custom system prompt here",
                         )
 

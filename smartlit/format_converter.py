@@ -79,6 +79,15 @@ class FormatConverter:
 
         output_path = self.output_dir / f"{file_path.stem}.pdf"
 
+        # Non-native format annotation for .wd/.vip
+        if ext in (".wd", ".vip"):
+            source_name = "Wanfang" if ext == ".wd" else "Weipu"
+            logger.info(
+                "Converting %s via non-native parse (%s format). "
+                "Consider exporting to RIS/BibTeX from %s for better results.",
+                file_path.name, source_name, source_name,
+            )
+
         # Tier 1 – Native parse
         result = self._tier1_native(file_path, output_path, ext)
         if result is not None:

@@ -1,4 +1,4 @@
-from pathlib import Path
+﻿from pathlib import Path
 
 from smartlit.config import load_config
 
@@ -16,7 +16,7 @@ def test_default_config_loads():
 def test_config_ai_defaults():
     """AI config has correct default granularity, retries, and timeout."""
     cfg = load_config(CONFIG_DEFAULT_PATH)
-    assert cfg.ai.default_granularity == "abstract"
+    assert cfg.ai.default_granularity == "minimal"
     assert cfg.ai.max_retries == 3
     assert cfg.ai.timeout_seconds > 0
 

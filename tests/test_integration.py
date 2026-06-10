@@ -133,7 +133,7 @@ class TestEndToEndPipeline:
 
         def mock_parse(path):
             call_count["parse"] += 1
-            return _make_parse_result(f"Content of {path.name}")
+            return _make_parse_result(f"Content of {Path(path).name}")
 
         def mock_extract(**kwargs):
             call_count["extract"] += 1
@@ -143,7 +143,7 @@ class TestEndToEndPipeline:
                     return val
             return _make_knowledge()
 
-        def mock_write(knowledge, original_path):
+        def mock_write(knowledge, original_path, **kwargs):
             call_count["save"] += 1
             return Path(f"/vault/{knowledge.title}.md")
 
@@ -369,7 +369,7 @@ class TestPerformanceBaseline:
             timings["extract"] = time.perf_counter() - start
             return result
 
-        def timed_write(knowledge, original_path):
+        def timed_write(knowledge, original_path, **kwargs):
             start = time.perf_counter()
             path = tmp_path / "vault" / f"{knowledge.title}.md"
             timings["save"] = time.perf_counter() - start

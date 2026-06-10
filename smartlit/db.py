@@ -14,6 +14,7 @@ class Database:
     def __init__(self, db_path: str = "smartlit.db") -> None:
         """Create SQLite connection, enable row_factory, init tables."""
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.row_factory = sqlite3.Row
         self._init_tables()
 
@@ -62,8 +63,28 @@ class Database:
             self._conn.execute("ALTER TABLE records ADD COLUMN last_stage TEXT")
         except sqlite3.OperationalError:
             pass
-
-
+        # Phase 1: Quality assessment columns
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN quality_score INTEGER")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN quality_issues TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN needs_review BOOLEAN DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+        # Phase 3 T3.1: Multi-dimensional classification columns
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN research_tags TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute("ALTER TABLE records ADD COLUMN archive_folder TEXT")
+        except sqlite3.OperationalError:
+            pass
 
         self._conn.commit()
 
@@ -76,8 +97,9 @@ class Database:
                 file_id, original_path, file_hash, title, authors,
                 year, doi, status, mineru_output_path, ai_output_path,
                 obsidian_note_path, error_message, created_at, updated_at,
-                category, classification_confidence, classification_method, last_stage
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                category, classification_confidence, classification_method, last_stage,
+                quality_score, quality_issues, needs_review, research_tags, archive_folder
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_id) DO UPDATE SET
                 original_path = excluded.original_path,
                 file_hash = excluded.file_hash,
@@ -94,7 +116,12 @@ class Database:
                 category = excluded.category,
                 classification_confidence = excluded.classification_confidence,
                 classification_method = excluded.classification_method,
-                last_stage = excluded.last_stage
+                last_stage = excluded.last_stage,
+                quality_score = excluded.quality_score,
+                quality_issues = excluded.quality_issues,
+                needs_review = excluded.needs_review,
+                research_tags = excluded.research_tags,
+                archive_folder = excluded.archive_folder
             """,
             (
                 record.file_id,
@@ -112,6 +139,8 @@ class Database:
                 record.created_at.isoformat(),
                 now,
                 record.category, record.classification_confidence, record.classification_method, record.last_stage,
+                record.quality_score, json.dumps(record.quality_issues), record.needs_review,
+                json.dumps(record.research_tags), record.archive_folder,
             ),
         )
         self._conn.commit()
@@ -139,16 +168,27 @@ class Database:
         file_id: str,
         status: ProcessingStatus,
         error_message: str | None = None,
+        category: str | None = None,
     ) -> None:
-        """Update record status and optionally error_message."""
-        self._conn.execute(
-            """
-            UPDATE records
-            SET status = ?, error_message = ?, updated_at = ?
-            WHERE file_id = ?
-            """,
-            (status.value, error_message, datetime.now().isoformat(), file_id),
-        )
+        """Update record status, error_message, and optionally category."""
+        if category is not None:
+            self._conn.execute(
+                """
+                UPDATE records
+                SET status = ?, error_message = ?, category = ?, updated_at = ?
+                WHERE file_id = ?
+                """,
+                (status.value, error_message, category, datetime.now().isoformat(), file_id),
+            )
+        else:
+            self._conn.execute(
+                """
+                UPDATE records
+                SET status = ?, error_message = ?, updated_at = ?
+                WHERE file_id = ?
+                """,
+                (status.value, error_message, datetime.now().isoformat(), file_id),
+            )
         self._conn.commit()
 
     def exists_by_hash(self, file_hash: str) -> bool:
@@ -175,9 +215,16 @@ class Database:
             error_message=row["error_message"],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
-            category=row["category"], classification_confidence=row["classification_confidence"], classification_method=row["classification_method"], last_stage=row["last_stage"],
+            category=row["category"],
+            classification_confidence=row["classification_confidence"],
+            classification_method=row["classification_method"],
+            last_stage=row["last_stage"],
+            quality_score=row["quality_score"],
+            quality_issues=json.loads(row["quality_issues"]) if row["quality_issues"] else [],
+            needs_review=bool(row["needs_review"]),
+            research_tags=json.loads(row["research_tags"]) if row["research_tags"] else [],
+            archive_folder=row["archive_folder"],
         )
-
 
     def get_failed_records(self) -> list[LiteratureRecord]:
         """Retrieve all records with status 'failed'."""
@@ -206,7 +253,7 @@ class Database:
             "SELECT status, COUNT(*) AS cnt FROM records GROUP BY status"
         )
         return {row["status"]: row["cnt"] for row in cursor.fetchall()}
+
     def close(self) -> None:
         """Close the database connection."""
         self._conn.close()
-

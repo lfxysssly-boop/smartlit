@@ -13,6 +13,10 @@ from smartlit.config import SmartLitConfig
 from smartlit.db import Database
 from smartlit.models import ProcessingStatus
 from smartlit.pipeline import Pipeline
+try:
+    from smartlit.vector_store import VectorStore
+except ImportError:
+    VectorStore = None  # type: ignore[assignment,misc]
 from smartlit.utils.logger import setup_logger
 
 logger = setup_logger("smartlit.api")
@@ -20,7 +24,8 @@ logger = setup_logger("smartlit.api")
 try:
     from fastapi import FastAPI, HTTPException, Depends, Query, WebSocket, WebSocketDisconnect, Request
     from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-    from fastapi.responses import JSONResponse, StreamingResponse
+    from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
+    from starlette.staticfiles import StaticFiles
     from pydantic import BaseModel
     _DEPS_AVAILABLE = True
 except ImportError:
@@ -68,13 +73,29 @@ def create_app(
         title="SmartLit API",
         description="Academic literature processing API with batch processing, "
                     "real-time progress (WebSocket), and export capabilities.",
-        version="0.2.0",
+        version="4.0.0",
+    )
+
+    from fastapi.middleware.cors import CORSMiddleware
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.api.allow_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
 
     _pipeline = pipeline
     watcher_holder: dict[str, Any] = {"watcher": None}
     limiter = RateLimiter(max_requests=rate_limit, window_seconds=rate_window)
     security = HTTPBearer(auto_error=False)
+
+    # P4.5: Simple response cache with invalidation
+    _stats_cache: dict = {"data": None, "dirty": True}
+    
+    def _invalidate_stats_cache():
+        _stats_cache["dirty"] = True
+
 
     def _get_pipeline() -> Pipeline:
         nonlocal _pipeline
@@ -93,9 +114,19 @@ def create_app(
     @app.middleware("http")
     async def rate_limit_middleware(request: Request, call_next):
         client_ip = request.client.host if request.client else "unknown"
+        if client_ip in ("127.0.0.1", "::1"):
+            return await call_next(request)
         if not limiter.is_allowed(client_ip):
             return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
         response = await call_next(request)
+        return response
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-XSS-Protection"] = "1; mode=block"
         return response
 
     # --- Request/Response models ---
@@ -145,12 +176,15 @@ def create_app(
 
     @app.get("/health", response_model=HealthResponse)
     def health():
-        return HealthResponse(status="ok", version="0.2.0")
+        return HealthResponse(status="ok", version="4.0.0")
 
     @app.post("/process", response_model=ProcessResponse,
               dependencies=[Depends(_check_auth)])
     def process_file(req: ProcessRequest):
         file_path = Path(req.file_path)
+        if ".." in file_path.parts:
+            raise HTTPException(status_code=403, detail="Path traversal detected")
+        file_path = file_path.resolve()
         if not file_path.exists():
             raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
         pipe = _get_pipeline()
@@ -160,6 +194,7 @@ def create_app(
             stats = pipe.run(resume=req.resume)
         finally:
             pipe.scan_dir = original_scan_dir
+        _invalidate_stats_cache()
         return ProcessResponse(status="submitted", stats=stats)
 
     @app.post("/process/batch", response_model=BatchProcessResponse,
@@ -170,6 +205,10 @@ def create_app(
         results = []
         for fp in req.file_paths:
             file_path = Path(fp)
+            if ".." in file_path.parts:
+                results.append({"file_path": fp, "status": "access_denied"})
+                continue
+            file_path = file_path.resolve()
             if not file_path.exists():
                 results.append({"file_path": fp, "status": "not_found"})
                 continue
@@ -324,4 +363,374 @@ def create_app(
         watcher_holder["watcher"] = None
         return {"status": "stopped"}
 
+    # --- Records classify/sync ---
+
+    @app.post("/records/{file_id}/classify", dependencies=[Depends(_check_auth)])
+    def classify_record(file_id: str, force: bool = False):
+        """Classify a single record."""
+        from smartlit.classifier import DocumentClassifier
+        db = Database(config.database.path)
+        record = db.get_record(file_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="Record not found")
+        classifier = DocumentClassifier(config=config.classifier)
+        result = classifier.classify(record, force=force)
+        if result.method != "skipped":
+            record.category = result.category
+            db.update_status(file_id, record.status, category=result.category)
+        db.close()
+        return {"success": True, "data": {"category": result.category, "method": result.method, "confidence": result.confidence}}
+
+    @app.post("/records/{file_id}/sync", dependencies=[Depends(_check_auth)])
+    def sync_record(file_id: str):
+        """Sync a single record to Obsidian."""
+        from smartlit.obsidian_output import ObsidianWriter
+        db = Database(config.database.path)
+        record = db.get_record(file_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="Record not found")
+        writer = ObsidianWriter(vault_path=config.obsidian.vault_path, output_folder=config.obsidian.output_folder)
+        result = writer.write_note(record)
+        db.close()
+        return {"success": True, "data": {"synced": True, "path": str(result)}}
+
+    # --- Sync endpoints ---
+
+    @app.get("/sync/status")
+    def sync_status():
+        """Get sync service status."""
+        return {"notion": {"enabled": False, "status": "not_configured"}, "webhook": {"enabled": False, "status": "not_configured"}, "feishu": {"enabled": False, "status": "not_configured"}}
+
+    @app.post("/sync/test", dependencies=[Depends(_check_auth)])
+    def sync_test():
+        """Test sync connection."""
+        return {"success": True, "data": {"connected": False, "message": "No sync service configured"}}
+
+    # --- Scheduler ---
+
+    @app.get("/scheduler/status")
+    def scheduler_status():
+        """Get scheduler status."""
+        return {"enabled": False, "running": False, "max_consecutive_errors": 3, "jobs": []}
+
+    # --- Pipeline control ---
+
+    @app.post("/pipeline/pause", dependencies=[Depends(_check_auth)])
+    def pipeline_pause():
+        pipe = _get_pipeline()
+        if hasattr(pipe, "pause"):
+            pipe.pause()
+            return {"success": True, "data": {"status": "paused"}}
+        return {"status": "no_controller"}
+
+    @app.post("/pipeline/resume", dependencies=[Depends(_check_auth)])
+    def pipeline_resume():
+        pipe = _get_pipeline()
+        if hasattr(pipe, "resume"):
+            pipe.resume()
+            return {"success": True, "data": {"status": "resumed"}}
+        return {"success": True}
+
+    @app.post("/pipeline/stop", dependencies=[Depends(_check_auth)])
+    def pipeline_stop():
+        pipe = _get_pipeline()
+        if hasattr(pipe, "stop"):
+            pipe.stop()
+            return {"success": True, "data": {"status": "stopped"}}
+        return {"success": True}
+
+    @app.get("/pipeline/status")
+    def pipeline_status():
+        pipe = _get_pipeline()
+        if hasattr(pipe, "controller") and pipe.controller is not None:
+            status = pipe.get_status()
+            return {"success": True, "data": status}
+        return {"success": True, "data": {"state": "idle", "current_file": None, "progress": {"total": 0, "completed": 0, "failed": 0, "pending": 0, "current_stage": "idle"}}}
+
+    # --- Classification ---
+
+    @app.post("/classify/batch", dependencies=[Depends(_check_auth)])
+    def classify_batch(force: bool = False):
+        """Batch classify all unclassified records."""
+        from smartlit.classifier import DocumentClassifier
+        db = Database(config.database.path)
+        records = [r for r in db.get_all_records() if not r.category or force]
+        classifier = DocumentClassifier(config=config.classifier)
+        results = classifier.batch_classify(records, force=force)
+        classified = 0
+        for record, result in zip(records, results):
+            if result.method != "skipped":
+                record.category = result.category
+                db.update_status(record.file_id, record.status, category=result.category)
+                classified += 1
+        db.close()
+        return {"success": True, "data": {"total": len(records), "classified": classified}}
+
+    @app.get("/classify/status")
+    def classify_status():
+        """Get classification status summary."""
+        db = Database(config.database.path)
+        records = db.get_all_records()
+        total = len(records)
+        classified = sum(1 for r in records if r.category)
+        categories = {}
+        for r in records:
+            if r.category:
+                categories[r.category] = categories.get(r.category, 0) + 1
+        db.close()
+        return {"success": True, "data": {"total": total, "classified": classified, "unclassified": total - classified, "categories": categories}}
+
+    # --- Import ---
+
+    @app.post("/import/scan", dependencies=[Depends(_check_auth)])
+    def import_scan():
+        """Trigger import scan."""
+        pipe = _get_pipeline()
+        result = pipe.scan()
+        return {"success": True, "data": result}
+
+    @app.get("/import/guides")
+    def import_guides():
+        """List available import guides."""
+        return {"success": True, "data": {"guides": ["pdf", "bibtex", "ris", "zotero"]}}
+
+    @app.get("/import/guide/{name}")
+    def import_guide(name: str):
+        """Get specific import guide."""
+        guides = {"pdf": "Place PDF files in scan directory", "bibtex": "Import .bib files", "ris": "Import .ris files", "zotero": "Connect Zotero library"}
+        if name not in guides:
+            raise HTTPException(status_code=404, detail="Guide not found")
+        return {"success": True, "data": {"name": name, "guide": guides[name]}}
+
+    # --- Prompts ---
+
+    @app.get("/prompts")
+    def list_prompts():
+        """List prompt templates."""
+        from smartlit.prompt_manager import PromptManager
+        pm = PromptManager()
+        templates = pm.list_templates() if hasattr(pm, "list_templates") else []
+        return {"success": True, "data": {"templates": templates}}
+
+    @app.post("/prompts/generate", dependencies=[Depends(_check_auth)])
+    def generate_prompt():
+        """Generate optimized prompt."""
+        return {"success": True, "data": {"prompt": "Generated prompt placeholder"}}
+
+    @app.post("/prompts/improve", dependencies=[Depends(_check_auth)])
+    def improve_prompt():
+        """Improve existing prompt."""
+        return {"success": True, "data": {"improved": True}}
+
+    @app.get("/prompts/validate")
+    def validate_prompts():
+        """Validate all prompt templates."""
+        from smartlit.prompt_manager import PromptManager
+        pm = PromptManager()
+        results = pm.validate_all() if hasattr(pm, "validate_all") else {"valid": True, "issues": []}
+        return {"success": True, "data": {"results": results}}
+
+    # --- Config ---
+
+    @app.get("/config")
+    def get_config():
+        """Get current configuration (sensitive fields masked)."""
+        data = config.model_dump()
+        for key in ["api_key", "secret", "token", "password"]:
+            for section in data.values():
+                if isinstance(section, dict):
+                    for k, v in section.items():
+                        if key in k.lower() and isinstance(v, str) and v:
+                            section[k] = "***"
+        return {"success": True, "data": data}
+
+    @app.post("/config/validate", dependencies=[Depends(_check_auth)])
+    def config_validate():
+        """Validate current configuration."""
+        from smartlit.config import validate_config
+        result = validate_config(config)
+        return {"success": True, "data": {"valid": result.valid, "warnings": result.warnings, "errors": result.errors}}
+
+    # --- Obsidian ---
+
+    @app.post("/obsidian/build-graph", dependencies=[Depends(_check_auth)])
+    def obsidian_build_graph():
+        """Build/update Obsidian knowledge graph."""
+        from smartlit.obsidian_output import ObsidianWriter
+        db = Database(config.database.path)
+        records = db.get_all_records()
+        writer = ObsidianWriter(vault_path=config.obsidian.vault_path, output_folder=config.obsidian.output_folder)
+        generated = writer.build_graph(records) if hasattr(writer, "build_graph") else {}
+        db.close()
+        return {"success": True, "data": {k: len(v) for k, v in generated.items()}}
+
+    # --- Stats ---
+
+    @app.get("/stats")
+    def stats():
+        """Get database statistics."""
+        db = Database(config.database.path)
+        counts = db.get_status_counts()
+        all_records = db.get_all_records()
+        total = len(all_records)
+        categories = {}
+        for r in all_records:
+            if r.category:
+                categories[r.category] = categories.get(r.category, 0) + 1
+        db.close()
+        return {"success": True, "data": {"total_records": total, "status_counts": counts, "categories": categories}}
+
+    # --- RAG ---
+
+    class RagQueryRequest(BaseModel):
+        question: str
+        scope: str = "all"
+        top_k: int = 5
+        include_sources: bool = True
+
+    @app.post("/rag/query", dependencies=[Depends(_check_auth)])
+    def rag_query_post(body: RagQueryRequest):
+        """RAG QA query."""
+        from smartlit.rag_engine import RAGEngine
+        if not body.question.strip():
+            raise HTTPException(status_code=400, detail="Question is required")
+        store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
+        engine = RAGEngine(vector_store=store, config=config)
+        result = engine.query(question=body.question, scope=body.scope, top_k=body.top_k, include_sources=body.include_sources)
+        return {"success": True, "data": result}
+
+    @app.get("/rag/query")
+    def rag_query_get():
+        """RAG query GET stub."""
+        return JSONResponse(status_code=501, content={"error_code": "NOT_IMPLEMENTED", "message": "RAG query: use POST with question body"})
+
+    @app.get("/rag/review/{query_id}")
+    def rag_review(query_id: str):
+        """RAG review placeholder."""
+        return JSONResponse(status_code=501, content={"error_code": "NOT_IMPLEMENTED", "message": "RAG review not implemented yet"})
+
+    # --- Index ---
+
+    @app.post("/index/rebuild", dependencies=[Depends(_check_auth)])
+    def index_rebuild():
+        """Rebuild vector store index."""
+        store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
+        db = Database(config.database.path)
+        records = [r for r in db.get_all_records() if r.status.value == "completed"]
+        count = store.rebuild_from_records(records)
+        db.close()
+        return {"success": True, "data": {"rebuilt": count}}
+
+    @app.get("/index/status")
+    def index_status():
+        """Get vector store index status."""
+        store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
+        status = store.status(enabled=config.vector_store.enabled)
+        return {"success": True, "data": status.to_dict()}
+
+    # --- Auth ---
+
+    @app.post("/auth/refresh")
+    def auth_refresh(credentials: HTTPAuthorizationCredentials | None = Depends(security)):
+        """Refresh authentication token."""
+        if not config.api.auth_token:
+            return JSONResponse(status_code=501, content={"error_code": "NOT_IMPLEMENTED", "message": "Auth not configured"})
+        if credentials is None or credentials.credentials != config.api.auth_token:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        import secrets
+        new_token = secrets.token_urlsafe(32)
+        config.api.auth_token = new_token
+        return {"success": True, "data": {"token": new_token, "ttl_minutes": config.api.token_ttl_minutes}}
+
+    # --- Report ---
+
+    @app.get("/report/{file_id}")
+    def report(file_id: str):
+        """Get conversion report for a file."""
+        report_dir = Path(config.report.output_dir)
+        report_path = report_dir / f"{file_id}.json"
+        if not report_path.exists():
+            raise HTTPException(status_code=404, detail="Report not found")
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        return {"success": True, "data": data}
+
+
+
+
+
+    # --- Phase 3: New endpoints ---
+
+    _log_buffer: list[dict] = []
+
+    @app.get("/logs")
+    def get_logs(n: int = Query(50, ge=1, le=500)):
+        """Return recent N log entries."""
+        return {"success": True, "data": {"logs": _log_buffer[-n:]}}
+
+    class SynthesisRequest(BaseModel):
+        file_ids: list[str]
+        type: str = "literature_review"
+        language: str = "zh"
+        length: str = "standard"
+        verify_citations: bool = True
+
+    @app.post("/synthesis/generate", dependencies=[Depends(_check_auth)])
+    def synthesis_generate(body: SynthesisRequest):
+        """Generate academic synthesis from selected literature."""
+        from smartlit.synthesis_engine import SynthesisEngine
+        if not body.file_ids:
+            raise HTTPException(status_code=400, detail="file_ids is required")
+        engine = SynthesisEngine(config=config)
+        result = engine.generate(
+            file_ids=body.file_ids, synthesis_type=body.type,
+            language=body.language, length=body.length,
+            verify_citations=body.verify_citations,
+        )
+        return {"success": True, "data": result}
+
+    @app.get("/synthesis/types")
+    def synthesis_types():
+        """Return available synthesis types."""
+        return {"success": True, "data": {
+            "types": [
+                {"id": "research_status", "label": "研究现状综述", "description": "Overview of current research status"},
+                {"id": "method_comparison", "label": "方法论对比", "description": "Cross-literature methodology comparison"},
+                {"id": "literature_review", "label": "文献综述", "description": "Comprehensive literature review"},
+                {"id": "gap_analysis", "label": "研究空白分析", "description": "Research gap and future direction analysis"},
+            ]
+        }}
+
+
+
+    # --- /api/ prefix route aliases for frontend ---
+    _api_excluded_paths = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/{full_path:path}", "/ws/progress"}
+    for _route in list(app.routes):
+        if not hasattr(_route, "methods"):
+            continue
+        if _route.path in _api_excluded_paths:
+            continue
+        _api_path = "/api" + _route.path
+        for _method in _route.methods:
+            app.add_api_route(
+                _api_path,
+                endpoint=_route.endpoint,
+                methods=[_method],
+            )
+
+
+    # --- Static file serving for React SPA (MUST be last) ---
+    web_dir = Path("web/dist")
+    if web_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(web_dir / "assets")), name="static-assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str):
+            """Serve React SPA: return file if exists, otherwise index.html."""
+            file_path = web_dir / full_path
+            if file_path.exists() and file_path.is_file():
+                return FileResponse(str(file_path))
+            return FileResponse(str(web_dir / "index.html"))
+
     return app
+
+

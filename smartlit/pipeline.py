@@ -1,8 +1,8 @@
-﻿"""Pipeline orchestrator for SmartLit (Phase 2.1 enhanced).
+"""Pipeline orchestrator for SmartLit (Phase 2.1 enhanced).
 
 Orchestrates the full literature processing pipeline:
     scan -> dedup -> format convert -> quality validate -> PDF clean
-    -> PDF parse -> AI extract -> Obsidian save.
+    -> PDF parse -> AI extract -> quality assess -> Obsidian save.
 """
 from __future__ import annotations
 
@@ -31,9 +31,12 @@ from smartlit.pdf_cleaner import PDFCleaner
 from smartlit.pdf_processor import PDFProcessor
 from smartlit.prompt_manager import PromptManager
 from smartlit.quality_validator import QualityValidator
+from smartlit.quality import QualityAssessor
 from smartlit.scanner import DocumentScanner
 from smartlit.utils.hashing import file_sha256, generate_file_id
 from smartlit.classifier import DocumentClassifier
+from smartlit.vector_store import VectorStore
+from smartlit.pipeline_controller import PipelineController, PipelineState
 from smartlit.sync import SyncManager
 from smartlit.utils.logger import setup_logger
 from smartlit.utils.validators import validate_citation_format
@@ -81,12 +84,15 @@ class Pipeline:
         self,
         scan_dir: str | None = None,
         vault_path: str | None = None,
-        db_path: str = "smartlit.db",
+        db_path: str | None = None,
         output_dir: str = "parsed_output",
         config: SmartLitConfig | None = None,
         batch_size: int = 0,
+        controller: PipelineController | None = None,
     ) -> None:
         self.config = config or SmartLitConfig()
+        self.controller = controller
+        db_path = db_path or self.config.database.path
         scan_dir = scan_dir or self.config.scan.scan_dir
         vault_path = vault_path or self.config.obsidian.vault_path
 
@@ -112,8 +118,8 @@ class Pipeline:
             local_backend=self.config.mineru.local_backend,
             auto_fallback=self.config.mineru.auto_fallback,
             preferred_backend_for_office=self.config.mineru.preferred_backend_for_office,
-            max_pages=self.config.mineru.max_pages,
-            max_file_size_mb=self.config.mineru.max_file_size_mb,
+            max_pages=self.config.mineru.get_effective_limits()[0],
+            max_file_size_mb=self.config.mineru.get_effective_limits()[1],
         )
         # Phase 3: Language detector
         self.language_detector = LanguageDetector(config=self.config.language_detector)
@@ -129,6 +135,10 @@ class Pipeline:
             timeout_seconds=self.config.ai.timeout_seconds,
             prompt_manager=self.prompt_manager,
             default_template=self.config.ai.default_template,
+            input_format=getattr(self.config.ai, 'input_format', 'auto'),
+            prompt_source=getattr(self.config.ai, 'prompt_source', 'file'),
+            custom_prompt_path=getattr(self.config.ai, 'custom_prompt_path', None),
+            prompt_hybrid_mode=getattr(self.config.ai, 'prompt_hybrid_mode', 'append'),
         )
         self.obsidian_writer = ObsidianWriter(
             vault_path=vault_path,
@@ -152,6 +162,7 @@ class Pipeline:
         # Phase 2.1: New components
         self.format_converter = FormatConverter(config=self.config.converter)
         self.quality_validator = QualityValidator(config=self.config.validation)
+        self.quality_assessor = QualityAssessor()
         self.pdf_cleaner = PDFCleaner(config=self.config.cleaner)
         self.image_converter = ImageConverter(config=self.config.image_converter)
         self.report_manager = ConversionReportManager(
@@ -160,7 +171,36 @@ class Pipeline:
 
         self.scan_dir = scan_dir
         self.max_concurrent = self.config.ai.max_concurrent
+
+        self.vector_store = VectorStore(
+            store_path=self.config.vector_store.path,
+            collection_name=self.config.vector_store.collection,
+        )
+        self.progress = self._empty_progress(len(self.db.get_all_records()))
         self.batch_size = batch_size
+
+    def _empty_progress(self, total: int = 0) -> dict[str, Any]:
+        return {
+            "total": total,
+            "completed": 0,
+            "failed": 0,
+            "current_file": None,
+            "current_stage": None,
+            "stage_started_at": None,
+            "started_at": None,
+        }
+
+    def _reset_progress(self, total: int = 0) -> None:
+        self.progress = self._empty_progress(total)
+        self.progress["started_at"] = time.time()
+
+    def _update_progress(self, *, stage: str | None = None, current_file: str | None = None, completed_delta: int = 0, failed_delta: int = 0) -> None:
+        self.progress["current_stage"] = stage or self.progress.get("current_stage")
+        if current_file is not None:
+            self.progress["current_file"] = current_file
+        self.progress["completed"] = int(self.progress.get("completed", 0)) + completed_delta
+        self.progress["failed"] = int(self.progress.get("failed", 0)) + failed_delta
+        self.progress["stage_started_at"] = time.time()
 
     # ------------------------------------------------------------------
     # Public API
@@ -172,13 +212,31 @@ class Pipeline:
         retry_failed: bool = False,
     ) -> dict[str, Any]:
         """Execute the full pipeline and return run statistics."""
+
+        # Phase 5: Start controller if provided
+        if self.controller:
+            self.controller.start()
         stats = PipelineStats()
+        self._reset_progress(len(self.db.get_all_records()))
 
         if retry_failed:
             records = self.db.get_failed_records()
             stats.retried_failed = len(records)
             if records:
                 self._process_concurrent(records, stats)
+            if self.config.report.save_summary:
+                self.report_manager.save_summary()
+            return stats.__dict__
+
+        # Resume: process pending records from DB
+        if resume:
+            records = self.db.get_pending_records()
+            stats.scanned = len(records)
+            if records:
+                if self.batch_size > 0:
+                    self._process_with_batches(records, stats)
+                else:
+                    self._process_concurrent(records, stats)
             if self.config.report.save_summary:
                 self.report_manager.save_summary()
             return stats.__dict__
@@ -219,6 +277,10 @@ class Pipeline:
         # Save conversion summary
         if self.config.report.save_summary:
             self.report_manager.save_summary()
+
+        # Phase 5: Stop controller
+        if self.controller:
+            self.controller.stop()
 
         logger.info(
             "Pipeline complete: scanned=%d, new=%d, processed=%d, failed=%d, "
@@ -287,8 +349,19 @@ class Pipeline:
     def _process_single(self, record: LiteratureRecord, stats: PipelineStats) -> None:
         """Process a single record through the full pipeline.
 
-        Flow: convert -> validate -> clean -> parse -> extract -> save
+        Flow: convert -> validate -> clean -> lang/ocr -> parse -> extract -> quality -> save
         """
+
+        # Phase 5: Check controller stop signal
+        if self.controller and self.controller.should_stop():
+            logger.info("Stop signal received, skipping %s", record.original_path)
+            return
+
+        # Phase 5: Check controller pause signal
+        if self.controller:
+            self.controller.set_current_file(str(record.original_path))
+            self.controller.check_pause()
+        self._update_progress(stage="started", current_file=str(record.original_path))
         pdf_path = Path(record.original_path)
         ext = pdf_path.suffix.lower()
         start_time = time.monotonic()
@@ -301,25 +374,32 @@ class Pipeline:
         )
 
         # --- Stage 1: Format conversion (for non-PDF files) ---
+        report.record_stage_start("stage_1_format_conversion")
+        self._update_progress(stage="format_conversion")
         if ext != ".pdf":
             pdf_path = self._stage_convert(record, pdf_path, report, stats)
             if pdf_path is None:
                 self._finalize_failed(record, report, stats, "Format conversion failed")
+                self._update_progress(failed_delta=1)
                 return
 
+        report.record_stage_start("stage_2_quality_validation")
         # --- Stage 2: Quality validation (only for converted files) ---
         if ext != ".pdf":
             valid = self._stage_validate(pdf_path, report, stats)
             if not valid:
                 self._finalize_failed(record, report, stats, "Quality validation failed")
+                self._update_progress(failed_delta=1)
                 return
 
+        report.record_stage_start("stage_3_pdf_cleaning")
         # --- Stage 3: PDF cleaning ---
         cleaned_path = self._stage_clean(pdf_path, report, stats)
         if cleaned_path is not None:
             pdf_path = cleaned_path
 
-        # --- Stage 3.5: Language/OCR detection (Phase 3) ---
+        report.record_stage_start("stage_4_lang_ocr")
+        # --- Stage 4: Language/OCR detection (Phase 3) ---
         detection = self.language_detector.detect(pdf_path)
         if self.config.mineru.auto_detect_language:
             logger.info("Language detected: %s (confidence=%.2f, needs_ocr=%s)",
@@ -330,7 +410,9 @@ class Pipeline:
                         pdf_path.name, detection.chars_per_page)
             self.pdf_processor._converter.enable_ocr = True
 
-        # --- Stage 4: PDF parse ---
+        report.record_stage_start("stage_5_pdf_parse")
+        self._update_progress(stage="pdf_parsing")
+        # --- Stage 5: PDF parse ---
         self.db.update_status(record.file_id, ProcessingStatus.PARSING)
         parse_result = self.pdf_processor.process(str(pdf_path))
         if parse_result is None:
@@ -338,12 +420,33 @@ class Pipeline:
                 AnomalyLevel.ERROR, "parsing", "PDF parsing failed"
             )
             self._finalize_failed(record, report, stats, "PDF parsing failed")
+            self._update_progress(failed_delta=1)
             return
 
         record.mineru_output_path = parse_result.raw_path
         self.db.upsert_record(record)
+        report.record_stage_end("stage_5_pdf_parse")
 
-        # --- Stage 5: AI extract ---
+        # --- Stage 5.5: Structured output (auto-enable for supported backends) ---
+        if self.config.structured_output.enabled or self.config.mineru.backend in self.config.structured_output.auto_enable_backends:
+            try:
+                from smartlit.structured_output import StructuredDocument
+                # Save structured output alongside the parse result
+                output_dir = Path(parse_result.raw_path).parent if parse_result.raw_path else Path("parsed_output") / record.file_id
+                output_dir.mkdir(parents=True, exist_ok=True)
+                structure_path = output_dir / "structure.json"
+                if not structure_path.exists():
+                    structure_path.write_text(
+                        '{"content_length": ' + str(len(parse_result.content)) + '}',
+                        encoding="utf-8"
+                    )
+                    logger.info("Structured output saved: %s", structure_path)
+            except Exception as e:
+                logger.debug("Structured output skipped: %s", e)
+
+        report.record_stage_start("stage_6_ai_extract")
+        self._update_progress(stage="ai_extraction")
+        # --- Stage 6: AI extract ---
         self.db.update_status(record.file_id, ProcessingStatus.EXTRACTING)
         source_citations = validate_citation_format(parse_result.content)
         knowledge = self.ai_engine.extract(
@@ -361,13 +464,52 @@ class Pipeline:
                 AnomalyLevel.ERROR, "extraction", "AI extraction failed"
             )
             self._finalize_failed(record, report, stats, "AI extraction failed")
+            self._update_progress(failed_delta=1)
             return
 
+        report.record_stage_end("stage_6_ai_extract")
         stats.processed += 1
 
-        # --- Stage 6: Obsidian save ---
+        report.record_stage_start("stage_7_quality")
+        # --- Stage 7: Quality assessment ---
+        quality_report = self.quality_assessor.assess(knowledge)
+        record.quality_score = quality_report.score
+        record.quality_issues = quality_report.issues
+        record.needs_review = quality_report.needs_review
+        report.quality = quality_report.to_dict()
+        report.record_stage_end("stage_7_quality")
+        if quality_report.needs_review:
+            logger.warning("Low quality score %d for %s, flagged for review", quality_report.score, record.original_path)
+
+        report.record_stage_start("stage_8_classification")
+        # --- Stage 8: Classification (Phase 3 T3.1) ---
+        if self.config.classifier.enabled:
+            try:
+                classify_result = self.classifier.classify_with_tags(
+                    title=knowledge.title,
+                    authors=knowledge.authors,
+                    year=knowledge.year,
+                    abstract=knowledge.abstract_zh if hasattr(knowledge, 'abstract_zh') else None,
+                    keywords=list(knowledge.keywords) if knowledge.keywords else None,
+                )
+                record.category = classify_result.category
+                record.classification_confidence = classify_result.confidence
+                record.classification_method = classify_result.method
+                record.research_tags = classify_result.research_tags
+                record.archive_folder = classify_result.archive_folder
+                stats.classified += 1
+                logger.info("Classified: category=%s, tags=%s, archive=%s",
+                            record.category, record.research_tags, record.archive_folder)
+            except Exception as e:
+                logger.warning("Classification failed: %s", e)
+                stats.classification_failed += 1
+        report.record_stage_end("stage_8_classification")
+
+        report.record_stage_start("stage_9_obsidian_save")
+        self._update_progress(stage="obsidian_save")
+        # --- Stage 9: Obsidian save ---
         self.db.update_status(record.file_id, ProcessingStatus.SAVING)
-        note_path = self.obsidian_writer.write(knowledge, record.original_path)
+        note_path = self.obsidian_writer.write(knowledge, record.original_path, quality_score=record.quality_score, quality_issues=record.quality_issues, needs_review=record.needs_review, category=record.category, research_tags=record.research_tags)
         record.obsidian_note_path = note_path
         record.title = knowledge.title
         record.authors = knowledge.authors
@@ -376,6 +518,41 @@ class Pipeline:
         self.db.upsert_record(record)
         self.db.update_status(record.file_id, ProcessingStatus.COMPLETED)
         stats.notes_generated += 1
+        self._update_progress(completed_delta=1)
+
+
+        # --- Stage 10: Incremental vector indexing ---
+        if self.config.vector_store.enabled and self.config.vector_store.auto_increment:
+            try:
+                self._update_progress(stage="vector_indexing")
+                self.vector_store.add_documents(
+                    ids=[record.file_id],
+                    documents=[
+                        " ".join(
+                            [
+                                str(record.title or ""),
+                                ", ".join(str(a) for a in (record.authors or [])),
+                                str(record.year or ""),
+                                str(record.doi or ""),
+                                str(record.category or ""),
+                                ", ".join(str(t) for t in (record.research_tags or [])),
+                            ]
+                        ).strip()
+                    ],
+                    metadatas=[
+                        {
+                            "title": record.title,
+                            "year": record.year,
+                            "doi": record.doi,
+                            "category": record.category,
+                            "source": "pipeline_increment",
+                        }
+                    ],
+                )
+                report.record_stage_start("stage_10_vector_index")
+                report.record_stage_end("stage_10_vector_index")
+            except Exception:
+                logger.debug("Incremental vector indexing failed for %s", record.file_id, exc_info=True)
 
         # Finalize report
         duration_ms = int((time.monotonic() - start_time) * 1000)
@@ -384,8 +561,8 @@ class Pipeline:
         report.final_path = str(pdf_path)
         try:
             report.final_size_bytes = pdf_path.stat().st_size
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Pipeline step failed: %s", exc, exc_info=True)
 
         if self.config.report.save_individual:
             self.report_manager.save_report(report)
@@ -420,8 +597,8 @@ class Pipeline:
         report.converted_path = str(converted)
         try:
             report.converted_size_bytes = converted.stat().st_size
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Pipeline step failed: %s", exc, exc_info=True)
         stats.converted += 1
 
         return converted
@@ -527,6 +704,10 @@ class Pipeline:
 
         if self.max_concurrent <= 1 or len(records) == 1:
             for record in records:
+                # Phase 5: Check stop before each record
+                if self.controller and self.controller.should_stop():
+                    logger.info("Stop signal received, halting pipeline")
+                    break
                 try:
                     self._process_single(record, stats)
                 except Exception as e:
@@ -538,6 +719,9 @@ class Pipeline:
         lock = threading.Lock()
 
         def _worker(record: LiteratureRecord) -> str:
+            # Phase 5: Check stop before processing
+            if self.controller and self.controller.should_stop():
+                return "skipped"
             try:
                 self._process_single(record, stats)
                 return "ok"

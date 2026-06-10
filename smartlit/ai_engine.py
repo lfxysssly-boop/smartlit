@@ -1,4 +1,4 @@
-﻿"""AI knowledge extraction engine using LiteLLM + Instructor."""
+"""AI knowledge extraction engine using LiteLLM + Instructor."""
 from __future__ import annotations
 
 import os
@@ -95,7 +95,12 @@ class AIEngine:
                  max_retries: int = 3, timeout_seconds: int = 120,
                  cache: AICache | None = None,
                  prompt_manager: PromptManager | None = None,
-                 default_template: str = "default"):
+                 default_template: str = "default",
+                 input_format: str = "auto",
+                 prompt_source: str = "file",
+                 custom_prompt_path: str | None = None,
+                 prompt_hybrid_mode: str = "append"):
+        self._prompt_hybrid_mode = prompt_hybrid_mode
         self.model = model
         self.api_base = api_base
         self.api_key_env = api_key_env
@@ -104,6 +109,9 @@ class AIEngine:
         self.timeout_seconds = timeout_seconds
         self.cache = cache
         self.default_template = default_template
+        self.input_format = input_format
+        self.prompt_source = prompt_source
+        self.custom_prompt_path = custom_prompt_path
         # PromptManager integration
         self.prompt_manager = prompt_manager
         if self.prompt_manager is None:
@@ -149,22 +157,72 @@ class AIEngine:
         """
         try:
             trimmed = self._trim_content(content, granularity)
-            logger.info(f"Starting AI extraction (granularity={granularity}, length={len(trimmed)})")
 
-            # --- Resolve system prompt and user prompt via PromptManager ---
+            # Phase 2 T2.5: Input format selection
+            input_fmt = self.input_format
+            use_json = False
+            if input_fmt == "json":
+                use_json = True
+            elif input_fmt == "auto":
+                use_json = self._should_use_json(trimmed)
+
+            if use_json:
+                logger.info("Using JSON structured format for AI extraction")
+
+            logger.info(f"Starting AI extraction (granularity={granularity}, length={len(trimmed)}, format={'json' if use_json else 'md'})")
+
+            # --- Resolve system prompt and user prompt (4 sources: file/ai_generated/custom/hybrid) ---
+            render_vars = {
+                "title": title or "Unknown",
+                "authors": ", ".join(authors) if authors else "Unknown",
+                "year": year or "Unknown",
+                "content": trimmed,
+            }
+            prompt_src = self.prompt_source
             if custom_prompt:
                 system_msg = custom_prompt
                 user_msg = trimmed
-            else:
+            elif prompt_src == "custom":
+                custom_path = self.custom_prompt_path
+                if custom_path:
+                    from smartlit.prompt_manager import PromptManager as _PM
+                    custom_tmpl = _PM.load_custom(custom_path)
+                    system_msg = custom_tmpl["system_prompt"]
+                    user_msg = custom_tmpl.get("user_prompt_template", "{content}").format(**render_vars)
+                else:
+                    logger.warning("prompt_source=custom but no custom_prompt_path set, falling back to file")
+                    prompt_src = "file"
+            elif prompt_src == "ai_generated":
+                from smartlit.prompt_generator import PromptGenerator
+                gen = PromptGenerator()
+                generated = gen.generate_from_content(trimmed, title=title or "Unknown")
+                system_msg = generated.get("system_prompt", "")
+                user_msg = generated.get("user_prompt", trimmed)
+            elif prompt_src == "hybrid":
+                template_name = self._resolve_template(file_path, title, metadata)
+                try:
+                    default_tmpl = self.prompt_manager.get_template(template_name)
+                    hybrid_mode = getattr(self, "_prompt_hybrid_mode", "append")
+                    if self.custom_prompt_path:
+                        from smartlit.prompt_manager import PromptManager as _PM, _render_string
+                        custom_tmpl = _PM.load_custom(self.custom_prompt_path)
+                        merged = _PM.merge_templates(default_tmpl, custom_tmpl, mode=hybrid_mode)
+                        system_msg = merged["system_prompt"]
+                        user_msg = _render_string(merged["user_prompt_template"], render_vars)
+                    else:
+                        system_msg = default_tmpl["system_prompt"]
+                        user_msg = self.prompt_manager.render(template_name, render_vars)
+                except Exception:
+                    logger.info("Hybrid mode: file template failed, falling back to AI generation")
+                    from smartlit.prompt_generator import PromptGenerator
+                    gen = PromptGenerator()
+                    generated = gen.generate_from_content(trimmed, title=title or "Unknown")
+                    system_msg = generated.get("system_prompt", "")
+                    user_msg = generated.get("user_prompt", trimmed)
+            else:  # "file" (default)
                 template_name = self._resolve_template(file_path, title, metadata)
                 tmpl = self.prompt_manager.get_template(template_name)
                 system_msg = tmpl["system_prompt"]
-                render_vars = {
-                    "title": title or "Unknown",
-                    "authors": ", ".join(authors) if authors else "Unknown",
-                    "year": year or "Unknown",
-                    "content": trimmed,
-                }
                 user_msg = self.prompt_manager.render(template_name, render_vars)
 
             prompt_hash = self.get_prompt_hash(system_msg + user_msg)
@@ -210,20 +268,46 @@ class AIEngine:
             logger.debug("Detected '%s' but template not available; using default.", detected)
         return self.default_template
 
+
+
+    def _should_use_json(self, content: str) -> bool:
+        """Determine if JSON structured format would be better for this content.
+
+        Returns True if the content has many formulas or tables,
+        which benefit from structured JSON representation.
+        """
+        formula_indicators = ["\\frac", "\\sum", "\\int", "\\begin{", "$$"]
+        formula_count = sum(content.count(ind) for ind in formula_indicators)
+        table_indicators = ["|---|", "<table", "| ---"]
+        table_count = sum(content.count(ind) for ind in table_indicators)
+        return formula_count > 5 or table_count > 3
+
     def _trim_content(self, content: str, granularity: str) -> str:
         """Trim content by granularity level."""
-        if granularity == "abstract":
-            match = re.search(
-                r'(?i)(?:abstract|摘要)[:\s]*\n*(.*?)(?=\n\s*(?:##|\d+\.|\bintroduction\b|\bkeywords\b|\b引言\b|\b关键词\b))',
-                content, re.DOTALL
-            )
-            if match:
-                return match.group(1).strip()
-            return content[:2000]
-        elif granularity == "full_text":
+        if granularity == "minimal":
+            # Extract abstract + conclusion only
+            sections = self._extract_sections(content, ["abstract", "摘要", "conclusion", "结论", "总结"])
+            if sections:
+                return sections
+            return content[:2000]  # Fallback: first 2000 chars
+        elif granularity == "standard":
+            # Extract abstract + method + conclusion
+            sections = self._extract_sections(content, ["abstract", "摘要", "method", "方法", "方法论", "methodology", "conclusion", "结论", "总结"])
+            if sections:
+                return sections
+            return content[:5000]  # Fallback: first 5000 chars
+        else:  # full_text
             return content
-        else:
-            return content[:5000]
+
+    def _extract_sections(self, content: str, section_names: list[str]) -> str:
+        """Extract named sections from content using regex."""
+        extracted = []
+        for name in section_names:
+            pattern = rf"(?i)(?:{re.escape(name)})[:\s]*\n*(.*?)(?=\n\s*(?:##|\d+\.|$))"
+            match = re.search(pattern, content, re.DOTALL)
+            if match:
+                extracted.append(match.group(1).strip())
+        return "\n\n".join(extracted) if extracted else ""
 
     def _call_llm(self, system_prompt: str, user_content: str) -> ExtractedKnowledge:
         """Call LLM via LiteLLM with Instructor for structured output."""

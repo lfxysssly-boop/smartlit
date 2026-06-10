@@ -24,6 +24,16 @@ from smartlit.utils.logger import setup_logger
 
 logger = setup_logger("smartlit.markdown_converter")
 
+# Per-backend file size (MB) and page count limits
+# (hard_limit, soft_limit) — hard: block, soft: warn
+_BACKEND_LIMITS: dict[str, dict[str, tuple[int | None, int | None]]] = {
+    "cloud_agent": {"size_mb": (10, 8), "pages": (20, 15)},
+    "cloud_v4":    {"size_mb": (200, 150), "pages": (200, 150)},
+    "local_cli":   {"size_mb": (None, 500), "pages": (None, 500)},
+    "local_python": {"size_mb": (None, 500), "pages": (None, 500)},
+    "markitdown":  {"size_mb": (50, 30), "pages": (None, None)},
+}
+
 
 @dataclass
 class ConversionResult:

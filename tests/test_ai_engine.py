@@ -32,7 +32,7 @@ def test_engine_extracts_knowledge():
     """Engine extracts structured knowledge from content."""
     engine = AIEngine(model="gpt-4o-mini")
     with patch.object(engine, "_call_llm", return_value=SAMPLE_AI_RESPONSE):
-        result = engine.extract(content="Sample paper content...", granularity="abstract")
+        result = engine.extract(content="Sample paper content...", granularity="minimal")
     assert isinstance(result, ExtractedKnowledge)
     assert result.title == "Deep Learning for Medical Imaging"
     assert len(result.key_findings) > 0
@@ -50,7 +50,7 @@ def test_engine_handles_api_failure():
     """Engine returns None on API failure instead of raising."""
     engine = AIEngine(model="gpt-4o-mini")
     with patch.object(engine, "_call_llm", side_effect=Exception("API Error")):
-        result = engine.extract(content="...", granularity="abstract")
+        result = engine.extract(content="...", granularity="minimal")
     assert result is None
 
 
@@ -96,7 +96,7 @@ class TestCallLLMReal:
                 with patch("smartlit.ai_engine.instructor") as mock_instructor:
                     mock_instructor.from_litellm.return_value = mock_client
                     with patch("smartlit.ai_engine.litellm_completion"):
-                        result = engine.extract(content="Paper content", granularity="abstract")
+                        result = engine.extract(content="Paper content", granularity="minimal")
         assert result is None
 
     def test_litellm_not_installed_gives_clear_error(self):
@@ -154,7 +154,7 @@ class TestCallLLMReal:
                 with patch("smartlit.ai_engine.instructor") as mock_instructor:
                     mock_instructor.from_litellm.return_value = mock_client
                     with patch("smartlit.ai_engine.litellm_completion"):
-                        result = engine.extract(content="Some paper abstract...", granularity="abstract")
+                        result = engine.extract(content="Some paper abstract...", granularity="minimal")
 
         assert isinstance(result, ExtractedKnowledge)
         assert result.title == "Deep Learning for Medical Imaging"

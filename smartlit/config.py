@@ -34,13 +34,17 @@ class AIConfig(BaseModel):
     model: str = "gpt-4o-mini"
     api_base: Optional[str] = None
     api_key_env: str = "OPENAI_API_KEY"
-    default_granularity: Literal["abstract", "full_text", "custom"] = "abstract"
+    default_granularity: Literal["minimal", "standard", "full_text"] = "minimal"
     max_retries: int = 3
     timeout_seconds: int = 120
     max_concurrent: int = 5
     temperature: float = 0.1
     cache_enabled: bool = True
     default_template: str = "default"
+    input_format: str = "auto"
+    prompt_source: str = "file"
+    custom_prompt_path: str | None = None
+    prompt_hybrid_mode: Literal["append", "replace_empty", "merge"] = "append"
 
 
 class MinerUConfig(BaseModel):
@@ -73,6 +77,20 @@ class MinerUConfig(BaseModel):
     max_file_size_mb: int = 200
     auto_fallback: bool = True
     preferred_backend_for_office: str = "markitdown"
+    cloud_max_pages: int | None = None
+    cloud_max_file_size_mb: int | None = None
+    local_max_pages: int | None = None
+    local_max_file_size_mb: int | None = None
+
+    def get_effective_limits(self) -> tuple[int, int]:
+        is_cloud = self.backend in ("cloud_agent", "cloud_v4")
+        if is_cloud:
+            pages = self.cloud_max_pages if self.cloud_max_pages is not None else self.max_pages
+            size = self.cloud_max_file_size_mb if self.cloud_max_file_size_mb is not None else self.max_file_size_mb
+        else:
+            pages = self.local_max_pages if self.local_max_pages is not None else self.max_pages
+            size = self.local_max_file_size_mb if self.local_max_file_size_mb is not None else self.max_file_size_mb
+        return pages, size
 
 
 class ObsidianConfig(BaseModel):
@@ -86,6 +104,15 @@ class ObsidianConfig(BaseModel):
     add_source_link: bool = True
     template_dir: str | None = None
     update_existing: bool = False
+    generate_author_pages: bool = True
+    generate_topic_pages: bool = True
+    generate_journal_pages: bool = True
+    generate_year_pages: bool = True
+    generate_moc: bool = True
+    author_folder: str = "作者"
+    topic_folder: str = "研究方向"
+    journal_folder: str = "期刊"
+    year_folder: str = "年份"
 
 
 class DatabaseConfig(BaseModel):
@@ -111,6 +138,7 @@ class CleanerConfig(BaseModel):
     output_dir: str = "cleaned_output"
     # Phase 2.1 T1.2: new cleaning features
     rotation_correction: bool = True
+    watermark_auto_ai_supplement: bool = True
     border_cropping: bool = True
     blank_page_removal: bool = True
     blank_page_image_threshold: float = 0.03
@@ -186,6 +214,7 @@ class StructuredOutputConfig(BaseModel):
     enabled: bool = False
     output_format: Literal["markdown", "json", "both"] = "markdown"
     include_layout: bool = False
+    auto_enable_backends: list[str] = Field(default_factory=lambda: ["markitdown"])
 
 
 class ZoteroConfig(BaseModel):
@@ -200,10 +229,12 @@ class ZoteroConfig(BaseModel):
 class APIConfig(BaseModel):
     """Web API configuration."""
 
-    enabled: bool = False
+    enabled: bool = True
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = 2659
+    allow_origins: list[str] = Field(default_factory=lambda: ["*"])
     auth_token: str | None = None
+    token_ttl_minutes: int = 60
 
 
 # --- Phase 4: New configuration classes ---
@@ -231,6 +262,10 @@ class ClassifierConfig(BaseModel):
             "military", "management", "art", "other",
         ]
     )
+    fuzzy_similarity_threshold: float = Field(default=0.3, ge=0.0, le=1.0)
+    max_research_tags: int = 5
+    archive_rules: list[dict[str, str]] = Field(default_factory=list)
+    default_archive_folder: str = "未分类"
 
 
 class NotionSyncConfig(BaseModel):
@@ -258,6 +293,75 @@ class WebhookConfig(BaseModel):
     secret: Optional[str] = None
 
 
+class FeishuSyncConfig(BaseModel):
+    """Feishu (Lark) sync configuration (Phase 3 T3.4)."""
+
+    enabled: bool = False
+    app_id: str = ""
+    app_secret: str = ""
+    app_id_env: str = "FEISHU_APP_ID"
+    app_secret_env: str = "FEISHU_APP_SECRET"
+    doc_token: Optional[str] = None
+    bitable_app_token: Optional[str] = None
+    bitable_table_id: Optional[str] = None
+    notify_chat_id: Optional[str] = None
+    conflict_resolution: Literal["skip", "overwrite", "create_new"] = "skip"
+    bitable_field_map: dict[str, str] = Field(default_factory=lambda: {
+        "title": "标题",
+        "authors": "作者",
+        "year": "年份",
+        "doi": "DOI",
+        "category": "分类",
+        "abstract": "摘要",
+        "research_tags": "研究标签",
+        "quality_score": "质量评分",
+    })
+
+
+class ModelFallbackConfig(BaseModel):
+    """Model automatic fallback configuration (Phase 5 T5.1)."""
+
+    enabled: bool = True
+    models: list[str] = Field(
+        default_factory=lambda: [
+            "gpt-4o-mini",
+            "gpt-4o",
+            "claude-3-haiku-20240307",
+        ]
+    )
+    retry_per_model: int = 2
+    timeout_per_model: int = 60
+    local_fallback_model: Optional[str] = None
+
+
+class PromptOptimizationConfig(BaseModel):
+    """Token structural trimming configuration (Phase 5 T5.3)."""
+
+    enabled: bool = True
+    mode: Literal["structural_only"] = "structural_only"
+    remove_extra_blank_lines: bool = True
+    merge_duplicate_constraints: bool = True
+    trim_verbose_examples: bool = True
+    max_example_length: int = 200
+    preserve_whitelist: list[str] = Field(
+        default_factory=lambda: [
+            "绝对", "必须", "禁止", "不允许",
+            "严格", "绝不", "不得",
+            "absolutely", "must", "never", "strictly", "forbidden",
+        ]
+    )
+
+
+
+class VectorStoreConfig(BaseModel):
+    """Vector store (ChromaDB) configuration."""
+
+    enabled: bool = True
+    path: str = "chroma_db"
+    collection: str = "smartlit_literature"
+    auto_increment: bool = True
+
+
 class SmartLitConfig(BaseModel):
     """Root configuration for SmartLit."""
 
@@ -281,6 +385,31 @@ class SmartLitConfig(BaseModel):
     classifier: ClassifierConfig = Field(default_factory=ClassifierConfig)
     notion_sync: NotionSyncConfig = Field(default_factory=NotionSyncConfig)
     webhook: WebhookConfig = Field(default_factory=WebhookConfig)
+    vector_store: VectorStoreConfig = Field(default_factory=VectorStoreConfig)
+    feishu_sync: FeishuSyncConfig = Field(default_factory=FeishuSyncConfig)
+    model_fallback: ModelFallbackConfig = Field(default_factory=ModelFallbackConfig)
+    prompt_optimization: PromptOptimizationConfig = Field(default_factory=PromptOptimizationConfig)
+
+    def get_config_level(self, level: str = "basic") -> dict:
+        """Return config subset for given level."""
+        basic = {
+            "scan": self.scan.model_dump(),
+            "ai": self.ai.model_dump(),
+            "obsidian": self.obsidian.model_dump(),
+        }
+        if level == "basic":
+            return basic
+        advanced = {**basic, "cleaner": self.cleaner.model_dump(), "classifier": self.classifier.model_dump()}
+        if level == "advanced":
+            return advanced
+        if level == "expert":
+            return {
+                **advanced,
+                "mineru": self.mineru.model_dump(),
+                "model_fallback": self.model_fallback.model_dump(),
+            }
+        # Unknown level falls back to basic
+        return basic
 
     @model_validator(mode="after")
     def _apply_env_overrides(self) -> "SmartLitConfig":

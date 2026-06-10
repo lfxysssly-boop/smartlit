@@ -66,6 +66,7 @@ class ConversionReport:
     file_id: str = ""
     original_path: str = ""
     original_format: str = ""
+    format_native: bool = True  # False for .wd/.vip (non-native parse)
     original_size_bytes: int = 0
 
     # Conversion stage
@@ -100,9 +101,84 @@ class ConversionReport:
     # Anomalies
     anomalies: list[Anomaly] = field(default_factory=list)
 
+    # Phase 1: Quality assessment
+    quality: dict[str, Any] = field(default_factory=dict)
+
+    # Phase 1: AI call tracking
+    ai_calls: list[dict[str, Any]] = field(default_factory=list)
+
+    # Phase 1: Resource usage
+    resource_usage: dict[str, Any] = field(default_factory=dict)
+
+    # Phase 1: Stage timeline
+    stage_timeline: list[dict[str, Any]] = field(default_factory=list)
+
     # Timestamps
     started_at: str = field(default_factory=lambda: datetime.now().isoformat())
     completed_at: str = ""
+
+    def record_stage_start(self, stage_name: str) -> None:
+        """Record the start of a pipeline stage."""
+        self.stage_timeline.append({
+            "stage": stage_name,
+            "start_time": datetime.now().isoformat(),
+            "end_time": None,
+            "duration_seconds": 0.0,
+        })
+
+    def record_stage_end(self, stage_name: str) -> None:
+        """Record the end of a pipeline stage."""
+        for stage in reversed(self.stage_timeline):
+            if stage["stage"] == stage_name and stage["end_time"] is None:
+                stage["end_time"] = datetime.now().isoformat()
+                start = datetime.fromisoformat(stage["start_time"])
+                end = datetime.fromisoformat(stage["end_time"])
+                stage["duration_seconds"] = round((end - start).total_seconds(), 3)
+                break
+
+    def record_ai_call(self, model: str, tokens: int = 0, cache_hit: bool = False, cost_estimate: float = 0.0) -> None:
+        """Record an AI model call."""
+        self.ai_calls.append({
+            "model": model,
+            "tokens": tokens,
+            "cache_hit": cache_hit,
+            "cost_estimate": cost_estimate,
+            "timestamp": datetime.now().isoformat(),
+        })
+
+    def record_resource_usage(self) -> None:
+        """Record current resource usage.
+
+        Priority: psutil (cross-platform) > resource (Unix) > fallback (0).
+        """
+        # 1. psutil (cross-platform, preferred)
+        try:
+            import psutil
+            proc = psutil.Process()
+            mem_info = proc.memory_info()
+            cpu_times = proc.cpu_times()
+            self.resource_usage = {
+                "peak_memory_kb": round(mem_info.rss / 1024),
+                "cpu_user_time_sec": round(cpu_times.user, 3),
+            }
+            return
+        except Exception as exc:
+            logger.warning("Conversion report step failed: %s", exc, exc_info=True)
+
+        # 2. resource module (Unix only)
+        try:
+            import resource  # type: ignore[import-not-found]
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            self.resource_usage = {
+                "peak_memory_kb": usage.ru_maxrss,
+                "cpu_user_time_sec": round(usage.ru_utime, 3),
+            }
+            return
+        except (ImportError, AttributeError):
+            pass
+
+        # 3. Fallback
+        self.resource_usage = {"peak_memory_kb": 0, "cpu_user_time_sec": 0}
 
     def add_anomaly(
         self,
@@ -144,6 +220,7 @@ class ConversionReport:
             "file_id": self.file_id,
             "original_path": self.original_path,
             "original_format": self.original_format,
+            "format_native": self.format_native,
             "original_size_bytes": self.original_size_bytes,
             "conversion": {
                 "status": self.conversion_status.value,
@@ -175,6 +252,10 @@ class ConversionReport:
                 "processing_duration_ms": self.processing_duration_ms,
             },
             "anomalies": [a.to_dict() for a in self.anomalies],
+            "quality": self.quality,
+            "ai_calls": self.ai_calls,
+            "resource_usage": self.resource_usage,
+            "stage_timeline": self.stage_timeline,
             "anomaly_summary": self.anomaly_summary(),
             "started_at": self.started_at,
             "completed_at": self.completed_at,
@@ -186,6 +267,7 @@ class ConversionReport:
             "=== SmartLit Conversion Report ===",
             "File: %s" % self.original_path,
             "Format: %s" % self.original_format,
+            "Native parse: %s" % ("Yes" if self.format_native else "No - consider exporting to RIS/BibTeX"),
             "ID: %s" % self.file_id,
             "",
             "--- Conversion ---",
@@ -254,8 +336,8 @@ class ConversionReportManager:
         )
         try:
             report.original_size_bytes = Path(original_path).stat().st_size
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Conversion report step failed: %s", exc, exc_info=True)
         self._reports.append(report)
         return report
 

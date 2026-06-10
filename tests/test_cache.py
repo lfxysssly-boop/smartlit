@@ -148,14 +148,14 @@ class TestAIEngineCacheIntegration:
         # First call: populate the cache via normal extract flow
         with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT) as mock_llm:
             result1 = engine_with_cache.extract(
-                content="whatever", granularity="abstract", file_id="file-001"
+                content="whatever", granularity="minimal", file_id="file-001"
             )
             assert mock_llm.call_count == 1
 
         # Second call: should hit cache and skip LLM
         with patch.object(engine_with_cache, "_call_llm") as mock_llm2:
             result2 = engine_with_cache.extract(
-                content="whatever", granularity="abstract", file_id="file-001"
+                content="whatever", granularity="minimal", file_id="file-001"
             )
             mock_llm2.assert_not_called()
 
@@ -168,7 +168,7 @@ class TestAIEngineCacheIntegration:
 
         with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT) as mock_llm:
             result = engine_with_cache.extract(
-                content="paper content", granularity="abstract", file_id="file-001"
+                content="paper content", granularity="minimal", file_id="file-001"
             )
             mock_llm.assert_called_once()
 
@@ -181,7 +181,7 @@ class TestAIEngineCacheIntegration:
         """When file_id is None, cache is not consulted or written."""
         with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT):
             result = engine_with_cache.extract(
-                content="paper content", granularity="abstract", file_id=None
+                content="paper content", granularity="minimal", file_id=None
             )
 
         assert isinstance(result, ExtractedKnowledge)
@@ -192,7 +192,7 @@ class TestAIEngineCacheIntegration:
         engine = AIEngine(model="gpt-4o-mini")  # no cache
         assert engine.cache is None
         with patch.object(engine, "_call_llm", return_value=SAMPLE_RESULT):
-            result = engine.extract(content="...", granularity="abstract", file_id="f1")
+            result = engine.extract(content="...", granularity="minimal", file_id="f1")
         assert isinstance(result, ExtractedKnowledge)
 
     def test_custom_prompt_changes_cache_key(self, engine_with_cache: AIEngine):
@@ -207,7 +207,7 @@ class TestAIEngineCacheIntegration:
         # Different custom prompt => different hash => cache miss
         with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT) as mock_llm:
             engine_with_cache.extract(
-                content="...", granularity="abstract",
+                content="...", granularity="minimal",
                 custom_prompt="custom extraction prompt", file_id="file-001"
             )
             mock_llm.assert_called_once()
@@ -216,7 +216,7 @@ class TestAIEngineCacheIntegration:
         """Cache distinguishes between abstract and full_text granularities."""
         with patch.object(engine_with_cache, "_call_llm", return_value=SAMPLE_RESULT):
             r1 = engine_with_cache.extract(
-                content="...", granularity="abstract", file_id="file-001"
+                content="...", granularity="minimal", file_id="file-001"
             )
 
         full_text_result = {**SAMPLE_RESULT, "title": "Full Text Extraction"}

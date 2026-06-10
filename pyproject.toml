@@ -4,10 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "smartlit"
-version = "0.1.0"
-description = "Academic literature processing system"
+version = "4.0.0"
+description = "SmartLit - Academic Literature Intelligent Processing System"
 readme = "README.md"
-requires-python = ">=3.11"
+keywords = ["academic", "literature", "pdf", "obsidian", "nlp", "knowledge-extraction"]
+authors = [
+    {name = "lfxysssly-boop"},
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
+requires-python = ">=3.10,<3.14"
 dependencies = [
     "typer[all]>=0.9.0",
     "pydantic>=2.0",
@@ -16,8 +27,9 @@ dependencies = [
     "litellm>=1.0",
     "instructor>=1.0",
     "apscheduler>=3.10",
-    "chromadb>=0.4",
+    "chromadb>=0.5",
     "pymupdf>=1.23",
+    "psutil>=5.9",
 ]
 
 [project.optional-dependencies]
@@ -30,9 +42,15 @@ dev = [
 [project.scripts]
 smartlit = "smartlit.cli:app"
 
+[project.urls]
+Homepage = "https://github.com/lfxysssly-boop/smartlit"
+Repository = "https://github.com/lfxysssly-boop/smartlit"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88
 target-version = "py311"
+
+

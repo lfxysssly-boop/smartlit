@@ -62,7 +62,7 @@ def test_export_csv(db_with_records, tmp_path):
     with out.open("r", encoding="utf-8") as f:
         reader = csv.reader(f)
         rows = list(reader)
-    assert rows[0] == ["file_id", "title", "authors", "year", "doi", "keywords", "status", "relevance_score"]
+    assert rows[0] == ["file_id", "title", "authors", "year", "doi", "keywords", "status", "relevance_score", "research_tags", "quality_score", "needs_review"]
     assert len(rows) == 4  # header + 3 records
 
 

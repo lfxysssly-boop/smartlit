@@ -160,8 +160,8 @@ class QualityValidator:
                 count = len(doc)
                 doc.close()
                 return count
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Quality check failed: %s", exc, exc_info=True)
 
         if ext == ".docx":
             try:
@@ -169,8 +169,8 @@ class QualityValidator:
                 doc = DocxDocument(str(source_path))
                 para_count = len(doc.paragraphs)
                 return max(1, para_count // 40) if para_count > 0 else None
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Quality check failed: %s", exc, exc_info=True)
 
         return None
 

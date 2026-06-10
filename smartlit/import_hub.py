@@ -81,6 +81,56 @@ IMPORT_GUIDES: dict[str, dict[str, str]] = {
         ),
         "note": "Zotero supports direct RIS/BibTeX export.",
     },
+    "xiaolvjing": {
+        "name": "XiaoLvJing",
+        "steps": (
+            "1. Open XiaoLvJing and select references\n"
+            "2. Click Export -> Choose RIS or BibTeX format\n"
+            "3. Save the exported file(s)\n"
+            "4. Place the exported file(s) in the import directory"
+        ),
+        "note": "XiaoLvJing supports RIS/BibTeX export.",
+    },
+    "doc2x": {
+        "name": "Doc2x",
+        "steps": (
+            "1. Process your documents in Doc2x\n"
+            "2. Export the results as JSON or Markdown\n"
+            "3. Place the exported file(s) in the import directory\n"
+            "4. SmartLit will auto-detect the Doc2x format"
+        ),
+        "note": "Doc2x outputs structured JSON/Markdown.",
+    },
+    "citavi": {
+        "name": "Citavi",
+        "steps": (
+            "1. Open your Citavi project\n"
+            "2. Select references -> File -> Export\n"
+            "3. Choose RIS, BibTeX, or XML format\n"
+            "4. Place the exported file(s) in the import directory"
+        ),
+        "note": "Citavi supports RIS, BibTeX, and XML export.",
+    },
+    "paperpile": {
+        "name": "Paperpile",
+        "steps": (
+            "1. Open Paperpile and select references\n"
+            "2. Click Export -> Choose RIS or BibTeX format\n"
+            "3. The file will be downloaded automatically\n"
+            "4. Place the downloaded file(s) in the import directory"
+        ),
+        "note": "Paperpile supports RIS and BibTeX export.",
+    },
+    "readcube": {
+        "name": "ReadCube (Papers)",
+        "steps": (
+            "1. Open ReadCube/Papers and select references\n"
+            "2. File -> Export -> Choose RIS or BibTeX format\n"
+            "3. Save the exported file(s)\n"
+            "4. Place the exported file(s) in the import directory"
+        ),
+        "note": "ReadCube (Papers) supports RIS and BibTeX export.",
+    },
 }
 
 
@@ -114,8 +164,13 @@ class ImportHub:
         self.import_dir = Path(self.config.import_dir).expanduser()
         self.stats = ImportStats()
 
-    def scan_and_import(self, target_dir: Path | None = None) -> list[ImportedRecord]:
-        """Scan the import directory (or target_dir) and import all supported files."""
+    def scan_and_import(self, target_dir: Path | None = None, recursive: bool = False) -> list[ImportedRecord]:
+        """Scan the import directory (or target_dir) and import all supported files.
+
+        Args:
+            target_dir: Directory to scan. Defaults to configured import_dir.
+            recursive: If True, scan subdirectories recursively.
+        """
         scan_dir = target_dir or self.import_dir
         if not scan_dir.exists():
             logger.warning("Import directory does not exist: %s", scan_dir)
@@ -123,13 +178,38 @@ class ImportHub:
 
         all_records: list[ImportedRecord] = []
         supported_exts = set(self.config.supported_export_formats)
+        exclude_dirs = {".git", "node_modules", "__pycache__", ".venv"}
 
-        for file_path in sorted(scan_dir.iterdir()):
+        if recursive:
+            all_files = []
+            for f in scan_dir.rglob("*"):
+                # Skip files inside excluded directories
+                rel = f.relative_to(scan_dir)
+                if any(part in exclude_dirs for part in rel.parts):
+                    continue
+                if f.is_file():
+                    all_files.append(f)
+            file_iter = sorted(all_files)
+        else:
+            file_iter = sorted(f for f in scan_dir.iterdir() if f.is_file())
+
+        for file_path in file_iter:
             if not file_path.is_file():
                 continue
             self.stats.files_scanned += 1
 
             ext = file_path.suffix.lower()
+
+            # Non-native format guidance for .wd/.vip
+            if ext in (".wd", ".vip"):
+                source = "wanfang" if ext == ".wd" else "weipu"
+                guide = IMPORT_GUIDES.get(source)
+                if guide:
+                    logger.info(
+                        "Non-native format detected: %s (%s). %s",
+                        file_path.name, ext, guide["note"],
+                    )
+
             if ext not in supported_exts:
                 self.stats.skipped_unsupported += 1
                 continue
@@ -202,3 +282,125 @@ class ImportHub:
     def list_guides() -> list[str]:
         """Return list of available guide names."""
         return list(IMPORT_GUIDES.keys())
+
+    @staticmethod
+    def show_guide(software: str) -> str:
+        """Return formatted guide text for a given software name."""
+        guide = IMPORT_GUIDES.get(software.lower())
+        if guide is None:
+            available = ", ".join(IMPORT_GUIDES.keys())
+            return f"No guide found for '{software}'. Available: {available}"
+        lines = [
+            f"# {guide['name']} - Export Guide",
+            "",
+            guide["steps"],
+            "",
+            f"Note: {guide['note']}",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def discover() -> dict[str, dict[str, str]]:
+        """Auto-discover installed literature management software databases.
+
+        Returns a dict of software name -> {path, status, note}.
+        """
+        import os
+        discoveries: dict[str, dict[str, str]] = {}
+        home = Path.home()
+
+        # Zotero
+        zotero_db = home / "Zotero" / "zotero.sqlite"
+        if zotero_db.exists():
+            discoveries["zotero"] = {
+                "path": str(zotero_db),
+                "status": "found",
+                "note": "Direct SQLite read supported via zotero_connector.py",
+            }
+        else:
+            discoveries["zotero"] = {
+                "path": "",
+                "status": "not_found",
+                "note": "Install Zotero or export to RIS/BibTeX",
+            }
+
+        # Mendeley (v2+ no local DB, check common export locations)
+        mendeley_dir = home / "AppData" / "Local" / "Mendeley Ltd" / "Mendeley Desktop"
+        if mendeley_dir.exists():
+            discoveries["mendeley"] = {
+                "path": str(mendeley_dir),
+                "status": "found",
+                "note": "Mendeley v2+ has no local DB. Use export feature.",
+            }
+        else:
+            discoveries["mendeley"] = {
+                "path": "",
+                "status": "not_found",
+                "note": "Install Mendeley or export references to RIS/BibTeX",
+            }
+
+        # EndNote (check common library locations)
+        endnote_paths = [
+            home / "Documents" / "My EndNote Library.enl",
+            home / "Documents" / "EndNote" / "My EndNote Library.enl",
+        ]
+        endnote_found = any(p.exists() for p in endnote_paths)
+        discoveries["endnote"] = {
+            "path": str(next((p for p in endnote_paths if p.exists()), "")),
+            "status": "found" if endnote_found else "not_found",
+            "note": ".enl cannot be read directly. Export to RIS/BibTeX/XML.",
+        }
+
+        # XiaoLvJing (小绿鲸)
+        xlvj_dir = home / "AppData" / "Local" / "XiaoLvJing"
+        discoveries["xiaolvjing"] = {
+            "path": str(xlvj_dir) if xlvj_dir.exists() else "",
+            "status": "found" if xlvj_dir.exists() else "not_found",
+            "note": "Export references to RIS/BibTeX from XiaoLvJing.",
+        }
+
+        return discoveries
+
+    @staticmethod
+    def detect_format(file_path: Path) -> str | None:
+        """Detect file format by magic number / content heuristics.
+
+        Returns format name (e.g. 'ris', 'bibtex', 'xml', 'csv') or None.
+        """
+        file_path = Path(file_path)
+        if not file_path.exists():
+            return None
+
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(512)
+        except Exception:
+            return None
+
+        head_stripped = head.strip()
+
+        # RIS: starts with "TY  -" or similar
+        if head_stripped.startswith("TY  -") or "\nTY  -" in head[:256]:
+            return "ris"
+
+        # BibTeX: starts with @
+        if head_stripped.startswith("@"):
+            return "bibtex"
+
+        # XML: starts with <?xml or <mods or <records
+        if head_stripped.startswith("<?xml") or head_stripped.startswith("<mods") or head_stripped.startswith("<records"):
+            return "xml"
+
+        # CSV: detect comma or tab separation
+        first_line = head_stripped.split("\n")[0] if "\n" in head_stripped else head_stripped[:200]
+        comma_count = first_line.count(",")
+        tab_count = first_line.count("\t")
+        if comma_count >= 3 or tab_count >= 3:
+            return "csv"
+
+        # ENW (EndNote): starts with "%0" or "%A"
+        if head_stripped.startswith("%0") or head_stripped.startswith("%A"):
+            return "enw"
+
+        return None
+

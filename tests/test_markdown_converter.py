@@ -9,6 +9,15 @@ import pytest
 from smartlit.markdown_converter import MarkdownConverter, ConversionResult
 
 
+# -- Helpers --------------------------------------------------------------
+
+def _no_table_extraction(mc):
+    """Return a context manager that mocks _extract_tables_from_markdown to
+    avoid importing smartlit.structured_output (which pulls in pydantic and
+    may fail or trigger heavy fallback chains)."""
+    return patch.object(mc, "_extract_tables_from_markdown", return_value=[])
+
+
 # -- Construction ---------------------------------------------------------
 
 class TestConstruction:
@@ -22,7 +31,9 @@ class TestConstruction:
             assert mc.backend == b
 
     def test_unknown_backend_returns_none(self, tmp_path):
-        mc = MarkdownConverter(backend="nonexistent")
+        # Disable auto_fallback so the fallback chain (which makes real
+        # network calls and subprocess invocations) is never triggered.
+        mc = MarkdownConverter(backend="nonexistent", auto_fallback=False)
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF")
         # convert() catches exceptions and returns None
@@ -46,8 +57,9 @@ class TestConvertBasics:
     def test_convert_returns_conversion_result(self, tmp_path):
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="markitdown")
-        with patch.object(mc, "_convert_markitdown", return_value=ConversionResult(markdown="# Test")):
+        mc = MarkdownConverter(backend="markitdown", output_dir=tmp_path / "out")
+        with patch.object(mc, "_convert_markitdown", return_value=ConversionResult(markdown="# Test")), \
+             _no_table_extraction(mc):
             result = mc.convert(dummy)
         assert isinstance(result, ConversionResult)
         assert result.markdown == "# Test"
@@ -57,7 +69,8 @@ class TestConvertBasics:
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
         mc = MarkdownConverter(backend="markitdown", output_dir=tmp_path / "out")
-        with patch.object(mc, "_convert_markitdown", return_value=ConversionResult(markdown="# Hello")):
+        with patch.object(mc, "_convert_markitdown", return_value=ConversionResult(markdown="# Hello")), \
+             _no_table_extraction(mc):
             result = mc.convert(dummy)
         assert (tmp_path / "out" / "test.md").exists()
         assert (tmp_path / "out" / "test.md").read_text(encoding="utf-8") == "# Hello"
@@ -69,7 +82,9 @@ class TestCloudAgent:
     def test_cloud_agent_calls_api(self, tmp_path):
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="cloud_agent")
+        # Disable fallback to prevent unmocked backends from running on
+        # unexpected errors; mock table extraction to avoid pydantic import.
+        mc = MarkdownConverter(backend="cloud_agent", auto_fallback=False, output_dir=tmp_path / "out")
 
         mock_resp_step1 = MagicMock()
         mock_resp_step1.json.return_value = {"code": 0, "data": {"task_id": "abc", "file_url": "https://upload.test"}}
@@ -85,7 +100,8 @@ class TestCloudAgent:
 
         with patch("requests.post", return_value=mock_resp_step1), \
              patch("requests.put", return_value=mock_put), \
-             patch("requests.get", side_effect=[mock_poll_resp, mock_md_resp]):
+             patch("requests.get", side_effect=[mock_poll_resp, mock_md_resp]), \
+             _no_table_extraction(mc):
             result = mc.convert(dummy)
 
         assert result is not None
@@ -95,7 +111,9 @@ class TestCloudAgent:
     def test_cloud_agent_error_handling(self, tmp_path):
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="cloud_agent")
+        # Disable fallback so only the primary backend is tested; the
+        # fallback chain would invoke real subprocess / network calls.
+        mc = MarkdownConverter(backend="cloud_agent", auto_fallback=False)
 
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"code": -1, "msg": "rate limited"}
@@ -111,7 +129,9 @@ class TestCloudV4:
     def test_cloud_v4_requires_token(self, tmp_path):
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="cloud_v4", api_token="")
+        # Disable fallback to avoid triggering real subprocess / network
+        # calls in the local_cli and markitdown fallback backends.
+        mc = MarkdownConverter(backend="cloud_v4", api_token="", auto_fallback=False)
         result = mc.convert(dummy)
         assert result is None
 
@@ -154,7 +174,8 @@ class TestLocalCLI:
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
         out = tmp_path / "out"
-        mc = MarkdownConverter(backend="local_cli", output_dir=out, local_cli_path="magic-pdf")
+        mc = MarkdownConverter(backend="local_cli", output_dir=out, local_cli_path="magic-pdf",
+                               auto_fallback=False)
 
         task_dir = out / "test"
         task_dir.mkdir(parents=True, exist_ok=True)
@@ -163,7 +184,8 @@ class TestLocalCLI:
         mock_result = MagicMock()
         mock_result.returncode = 0
 
-        with patch("subprocess.run", return_value=mock_result):
+        with patch("subprocess.run", return_value=mock_result), \
+             _no_table_extraction(mc):
             result = mc.convert(dummy)
 
         assert result is not None
@@ -173,7 +195,8 @@ class TestLocalCLI:
     def test_local_cli_failure(self, tmp_path):
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="local_cli")
+        # Disable fallback so the markitdown fallback backend is never tried.
+        mc = MarkdownConverter(backend="local_cli", auto_fallback=False)
 
         mock_result = MagicMock()
         mock_result.returncode = 1
@@ -190,7 +213,7 @@ class TestMarkitdown:
     def test_markitdown_success(self, tmp_path):
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="markitdown")
+        mc = MarkdownConverter(backend="markitdown", auto_fallback=False, output_dir=tmp_path / "out")
 
         mock_result = MagicMock()
         mock_result.text_content = "# MarkItDown Output"
@@ -198,7 +221,8 @@ class TestMarkitdown:
         mock_markitdown = MagicMock()
         mock_markitdown.MarkItDown.return_value.convert.return_value = mock_result
 
-        with patch.dict(sys.modules, {"markitdown": mock_markitdown}):
+        with patch.dict(sys.modules, {"markitdown": mock_markitdown}), \
+             _no_table_extraction(mc):
             result = mc.convert(dummy)
 
         assert result is not None
@@ -208,7 +232,8 @@ class TestMarkitdown:
     def test_markitdown_not_installed(self, tmp_path):
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="markitdown")
+        # Disable fallback so only the primary markitdown backend is tested.
+        mc = MarkdownConverter(backend="markitdown", auto_fallback=False)
 
         with patch.dict(sys.modules, {"markitdown": None}):
             result = mc.convert(dummy)

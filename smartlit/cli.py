@@ -1,4 +1,4 @@
-﻿"""SmartLit CLI — command-line interface for the academic literature processing system."""
+"""SmartLit CLI — command-line interface for the academic literature processing system."""
 from __future__ import annotations
 
 import time
@@ -204,6 +204,48 @@ def sync_test(
         console.print("[yellow]No sync targets configured[/yellow]")
 
 
+
+
+@sync_app.command("feishu")
+def sync_feishu(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+    limit: int = typer.Option(0, "--limit", "-n", help="最多同步条数（0=全部）"),
+):
+    """手动触发飞书同步"""
+    config = load_config(config_path)
+    if not config.feishu_sync.enabled:
+        console.print("[red]飞书同步未启用，请在配置中设置 feishu_sync.enabled: true[/red]")
+        return
+
+    db = Database(config.database.path)
+    records = db.get_all_records()
+    if limit > 0:
+        records = records[:limit]
+
+    if not records:
+        console.print("[yellow]没有可同步的文献记录[/yellow]")
+        db.close()
+        return
+
+    from smartlit.sync.feishu_sync import FeishuSync
+    feishu = FeishuSync(config.feishu_sync)
+
+    console.print(f"[blue]开始飞书同步（{len(records)} 条记录）...[/blue]")
+    success = 0
+    failed = 0
+    for i, record in enumerate(records, 1):
+        ok = feishu.sync(record)
+        if ok:
+            success += 1
+        else:
+            failed += 1
+        if i % 10 == 0:
+            console.print(f"  进度: {i}/{len(records)} (成功: {success}, 失败: {failed})")
+
+    console.print(f"[green]飞书同步完成: 成功 {success}, 失败 {failed}[/green]")
+    db.close()
+
+
 app.add_typer(sync_app, name="sync")
 
 
@@ -246,11 +288,14 @@ def run(
     dry_run: bool = typer.Option(False, "--dry-run", "-n", help="只扫描不处理，预览待处理文件"),
     resume: bool = typer.Option(False, "--resume", "-r", help="断点续传：只处理未完成的记录"),
     retry_failed: bool = typer.Option(False, "--retry-failed", help="重试所有失败的记录"),
+    granularity: str | None = typer.Option(None, "--granularity", "-g", help="提取粒度: minimal(摘要+结论), standard(摘要+方法+结论), full_text(全文)"),
 ):
     """运行文献处理流水线"""
     config = load_config(config_path)
     if scan_dir:
         config.scan.scan_dir = scan_dir
+    if granularity:
+        config.ai.default_granularity = granularity
     console.print("[bold green]SmartLit 开始运行[/bold green]")
     console.print(f"  扫描目录: {config.scan.scan_dir}")
     console.print(f"  AI模型: {config.ai.model}")
@@ -496,8 +541,8 @@ def stats(
         cache.close()
         table.add_row("Cache Entries", str(cache_stats["total_entries"]))
         table.add_row("Cache Size", f"{cache_stats['total_bytes'] / 1024:.1f} KB")
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger("smartlit.cli").warning("CLI operation failed: %s", exc, exc_info=True)
 
     console.print(table)
 
@@ -530,9 +575,28 @@ def clean(
 @app.command(name="config")
 def config_show(
     config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+    level: str | None = typer.Option(None, "--level", "-l", help="配置级别过滤: basic/advanced/expert"),
 ):
     """Show effective configuration"""
     config = load_config(config_path)
+
+    if level:
+        filtered = config.get_config_level(level)
+        table = Table(title=f"Configuration (level={level})")
+        table.add_column("Section", style="cyan")
+        table.add_column("Key", style="white")
+        table.add_column("Value", style="green")
+        for section_name, fields in filtered.items():
+            if isinstance(fields, dict):
+                for key, value in fields.items():
+                    if "token" in key.lower() or "key" in key.lower():
+                        value = "***" if value else "(not set)"
+                    table.add_row(section_name, key, str(value))
+            else:
+                table.add_row(section_name, "", str(fields))
+        console.print(table)
+        return
+
     table = Table(title="Effective Configuration")
     table.add_column("Section", style="cyan")
     table.add_column("Key", style="white")
@@ -554,6 +618,356 @@ def config_show(
             table.add_row(section_name, key, str(value))
     console.print(table)
 
+
+
+# --- Phase 5: Config validate/diff commands ---
+@app.command(name="config-validate")
+def config_validate(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """Validate configuration file and check dependencies"""
+    try:
+        config = load_config(config_path)
+        issues = []
+        # Check database path writable
+        db_dir = Path(config.database.path).parent
+        if not db_dir.exists():
+            issues.append(f"Database directory does not exist: {db_dir}")
+        # Check scan dir
+        if config.scan.scan_dir and not Path(config.scan.scan_dir).exists():
+            issues.append(f"Scan directory does not exist: {config.scan.scan_dir}")
+        # Check vault path
+        if config.obsidian.vault_path and not Path(config.obsidian.vault_path).exists():
+            issues.append(f"Vault path does not exist: {config.obsidian.vault_path}")
+        # Check API key
+        import os
+        if config.ai.api_key_env and not os.environ.get(config.ai.api_key_env):
+            issues.append(f"API key env var not set: {config.ai.api_key_env}")
+        # Check model fallback
+        if config.model_fallback.enabled and not config.model_fallback.models:
+            issues.append("Model fallback enabled but no models configured")
+        # Check prompt optimization
+        if config.prompt_optimization.enabled:
+            if config.prompt_optimization.mode not in ("structural_only",):
+                issues.append(f"Invalid prompt optimization mode: {config.prompt_optimization.mode}")
+
+        if issues:
+            console.print("[yellow]Configuration issues found:[/yellow]")
+            for issue in issues:
+                console.print(f"  - {issue}")
+        else:
+            console.print("[green]Configuration is valid[/green]")
+    except Exception as e:
+        console.print(f"[red]Configuration validation failed: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command(name="config-diff")
+def config_diff(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """Show differences between current and default configuration"""
+    from smartlit.config import SmartLitConfig as _SC
+    default = _SC()
+    try:
+        current = load_config(config_path)
+    except Exception as e:
+        console.print(f"[red]Failed to load config: {e}[/red]")
+        raise typer.Exit(1)
+    
+    default_dict = default.model_dump()
+    current_dict = current.model_dump()
+    
+    diffs = []
+    for section in default_dict:
+        if section not in current_dict:
+            diffs.append((section, "(missing)", ""))
+            continue
+        d_fields = default_dict[section] if isinstance(default_dict[section], dict) else {}
+        c_fields = current_dict[section] if isinstance(current_dict[section], dict) else {}
+        for key in d_fields:
+            d_val = d_fields.get(key)
+            c_val = c_fields.get(key)
+            if d_val != c_val:
+                diffs.append((section, key, f"{d_val} -> {c_val}"))
+    
+    if diffs:
+        table = Table(title="Configuration Differences")
+        table.add_column("Section", style="cyan")
+        table.add_column("Key", style="white")
+        table.add_column("Default -> Current", style="yellow")
+        for section, key, diff in diffs:
+            table.add_row(section, key, diff)
+        console.print(table)
+    else:
+        console.print("[green]Configuration matches defaults[/green]")
+
+
+# --- Phase 5: Prompts generate/improve/validate commands ---
+@app.command(name="prompts-generate")
+def prompts_generate(
+    discipline: str = typer.Argument(..., help="学科名称"),
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """Generate a new prompt template for a discipline"""
+    from smartlit.prompt_generator import PromptGenerator
+    config = load_config(config_path)
+    pg = PromptGenerator(model=config.ai.model, api_key_env=config.ai.api_key_env)
+    try:
+        template = pg.generate_template(discipline)
+        console.print(f"[green]Template generated for '{discipline}'[/green]")
+        console.print(f"System prompt preview: {template.get('system_prompt', '')[:200]}...")
+    except Exception as e:
+        console.print(f"[red]Failed to generate template: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command(name="prompts-improve")
+def prompts_improve(
+    discipline: str = typer.Argument(..., help="学科名称"),
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """Improve an existing prompt template based on feedback"""
+    from smartlit.prompt_generator import PromptGenerator
+    config = load_config(config_path)
+    pg = PromptGenerator(model=config.ai.model, api_key_env=config.ai.api_key_env)
+    try:
+        result = pg.improve_template(discipline)
+        console.print(f"[green]Template improved for '{discipline}'[/green]")
+        console.print(f"Changes: {result.get('changes', 'N/A')}")
+    except Exception as e:
+        console.print(f"[red]Failed to improve template: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command(name="prompts-validate-all")
+def prompts_validate_all(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """Validate all prompt templates"""
+    from smartlit.prompt_manager import PromptManager
+    pm = PromptManager(template_dir="prompts")
+    templates = pm.list_templates()
+    issues = []
+    for t in templates:
+        if not t.get("system_prompt"):
+            issues.append(f"Template '{t['name']}': missing system_prompt")
+        if not t.get("user_prompt_template"):
+            issues.append(f"Template '{t['name']}': missing user_prompt_template")
+    if issues:
+        console.print("[yellow]Template issues:[/yellow]")
+        for issue in issues:
+            console.print(f"  - {issue}")
+    else:
+        console.print(f"[green]All {len(templates)} templates are valid[/green]")
+
+
+
+@app.command()
+def guide(
+    software: str = typer.Argument(..., help="???????? (? zotero, mendeley, endnote, noteexpress, wanfang, weipu)"),
+):
+    """????????????"""
+    from smartlit.import_hub import ImportHub
+    result = ImportHub.show_guide(software)
+    console.print(result)
+
+
+@app.command()
+def collect(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+    interval: int = typer.Option(0, "--interval", "-i", help="?????????0=????"),
+    scan_dir: str | None = typer.Option(None, "--scan-dir", "-s", help="????"),
+):
+    """????????????"""
+    config = _load_config(config_path)
+    if scan_dir:
+        config.scan.scan_dir = scan_dir
+    from smartlit.pipeline import Pipeline
+    pipeline = Pipeline(config=config)
+    if interval > 0:
+        console.print(f"[blue]??????: ? {interval} ??????[/blue]")
+        import time
+        try:
+            while True:
+                stats = pipeline.run(resume=True)
+                console.print(f"[green]????: {stats}[/green]")
+                console.print(f"[dim]?? {interval} ??...[/dim]")
+                time.sleep(interval * 60)
+        except KeyboardInterrupt:
+            console.print("[yellow]???????[/yellow]")
+    else:
+        stats = pipeline.run(resume=True)
+        console.print(f"[green]????: {stats}[/green]")
+
+
+
+
+@app.command()
+def reclassify(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+    force: bool = typer.Option(False, "--force", "-f", help="强制重新分类已分类文献"),
+    category: str | None = typer.Option(None, "--category", help="只重新分类指定学科"),
+    use_fuzzy: bool = typer.Option(True, "--fuzzy/--no-fuzzy", help="启用模糊匹配"),
+):
+    """批量重新分类已入库文献"""
+    config = load_config(config_path)
+    db = Database(config.database.path)
+
+    if category:
+        records = [r for r in db.get_all_records() if r.category == category]
+    elif force:
+        records = db.get_all_records()
+    else:
+        records = [r for r in db.get_all_records() if not r.category]
+
+    if not records:
+        console.print("[yellow]没有需要重新分类的文献[/yellow]")
+        return
+
+    console.print(f"[blue]开始分类 {len(records)} 篇文献...[/blue]")
+
+    classifier = DocumentClassifier(config=config.classifier)
+
+    # First pass: fuzzy match against existing classified records
+    if use_fuzzy:
+        classified = [r for r in db.get_all_records() if r.category and r not in records]
+        fuzzy_count = 0
+        for record in records:
+            if not record.title:
+                continue
+            fuzzy_result = classifier.fuzzy_classify(record.title, classified, similarity_threshold=config.classifier.fuzzy_similarity_threshold)
+            if fuzzy_result:
+                record.category = fuzzy_result.category
+                record.classification_confidence = fuzzy_result.confidence
+                record.classification_method = fuzzy_result.method
+                record.research_tags = fuzzy_result.research_tags
+                db.upsert_record(record)
+                fuzzy_count += 1
+        console.print(f"[green]模糊匹配分类: {fuzzy_count} 篇[/green]")
+        records = [r for r in records if not r.category or force]
+
+    # Second pass: AI/rule classification for remaining
+    def _progress(current, total):
+        console.print(f"  分类进度: {current}/{total}", end="\r")
+
+    results = classifier.batch_classify(records, force=force, progress_callback=_progress)
+
+    classified_count = 0
+    for record, result in zip(records, results):
+        if result.method != "skipped":
+            record.category = result.category
+            record.classification_confidence = result.confidence
+            record.classification_method = result.method
+            record.research_tags = result.research_tags
+            record.archive_folder = result.archive_folder
+            db.upsert_record(record)
+            classified_count += 1
+
+    console.print(f"[green]分类完成: {classified_count} 篇文献已分类[/green]")
+    db.close()
+
+
+
+
+@app.command(name="obsidian-build-graph")
+def obsidian_build_graph(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+    incremental: bool = typer.Option(False, "--incremental", "-i", help="增量更新聚合页（只修改有变化的页面）"),
+):
+    """构建/更新 Obsidian 知识图谱"""
+    config = load_config(config_path)
+    db = Database(config.database.path)
+    records = db.get_all_records()
+
+    if not records:
+        console.print("[yellow]数据库中没有文献记录[/yellow]")
+        db.close()
+        return
+
+    console.print(f"[blue]正在构建知识图谱（{len(records)} 篇文献）...[/blue]")
+
+    from smartlit.obsidian_output import ObsidianWriter
+    writer = ObsidianWriter(
+        vault_path=config.obsidian.vault_path,
+        output_folder=config.obsidian.output_folder,
+        link_style=config.obsidian.link_style,
+        generate_author_pages=config.obsidian.generate_author_pages,
+        generate_topic_pages=config.obsidian.generate_topic_pages,
+        generate_journal_pages=config.obsidian.generate_journal_pages,
+        generate_year_pages=config.obsidian.generate_year_pages,
+        generate_moc=config.obsidian.generate_moc,
+        author_folder=config.obsidian.author_folder,
+        topic_folder=config.obsidian.topic_folder,
+        journal_folder=config.obsidian.journal_folder,
+        year_folder=config.obsidian.year_folder,
+    )
+
+    if incremental:
+        # For incremental, use all records as changed (full DB context)
+        generated = writer.build_graph_incremental(records, records)
+    else:
+        generated = writer.build_graph(records)
+
+    for page_type, paths in generated.items():
+        if paths:
+            console.print(f"[green]{page_type}: {len(paths)} 个页面已生成[/green]")
+
+    console.print("[green]知识图谱构建完成[/green]")
+    db.close()
+
+
+
+
+# --- Phase 2: Index commands ---
+index_app = typer.Typer(name="index", help="????????")
+
+
+@index_app.command("rebuild")
+def index_rebuild(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+    limit: int = typer.Option(0, "--limit", "-n", help="???????0=???"),
+):
+    """??????"""
+    from smartlit.vector_store import VectorStore
+
+    config = load_config(config_path)
+    db = Database(config.database.path)
+    records = [r for r in db.get_all_records() if r.status.value == 'completed']
+    if limit > 0:
+        records = records[:limit]
+
+    if not records:
+        console.print("[yellow]???????????[/yellow]")
+        db.close()
+        return
+
+    store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
+    console.print(f"[blue]???????{len(records)} ????...[/blue]")
+    count = store.rebuild_from_records(records)
+    console.print(f"[green]??????: ??? {count} ?????[/green]")
+    db.close()
+
+
+@index_app.command("status")
+def index_status(
+    config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
+):
+    """????????"""
+    from smartlit.vector_store import VectorStore
+
+    config = load_config(config_path)
+    store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
+    status = store.status(enabled=config.vector_store.enabled)
+    table = Table(title="Vector Index Status")
+    table.add_column("??", style="cyan")
+    table.add_column("?", style="green")
+    for key, value in status.to_dict().items():
+        table.add_row(key, str(value))
+    console.print(table)
+
+
+app.add_typer(index_app, name="index")
 
 if __name__ == "__main__":
     app()

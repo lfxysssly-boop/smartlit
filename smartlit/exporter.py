@@ -1,4 +1,4 @@
-﻿"""Batch export and reporting for SmartLit."""
+"""Batch export and reporting for SmartLit."""
 
 import csv
 import json
@@ -55,7 +55,15 @@ class Exporter:
             lines.append(f"  author = {{{author_str}}},")
             lines.append(f"  year = {{{year}}},")
             lines.append(f"  doi = {{{doi}}},")
-            lines.append(f"  keywords = {{}}")
+            kw_parts = list(rec.research_tags) if rec.research_tags else []
+            keywords_str = ", ".join(kw_parts)
+            lines.append(f"  keywords = {{{keywords_str}}},")
+            comment_parts = []
+            if rec.quality_score is not None:
+                comment_parts.append(f"quality_score={rec.quality_score}")
+            comment_parts.append(f"needs_review={'true' if rec.needs_review else 'false'}")
+            comment_str = "; ".join(comment_parts)
+            lines.append(f"  comment = {{{comment_str}}}")
             lines.append("}")
             lines.append("")
         output_path.write_text("\n".join(lines), encoding="utf-8")
@@ -76,6 +84,14 @@ class Exporter:
                 lines.append(f"PY  - {rec.year}")
             if rec.doi:
                 lines.append(f"DO  - {rec.doi}")
+            if rec.quality_score is not None or rec.needs_review:
+                note_parts = []
+                if rec.quality_score is not None:
+                    note_parts.append(f"quality_score={rec.quality_score}")
+                note_parts.append(f"needs_review={'true' if rec.needs_review else 'false'}")
+                lines.append(f"N1  - {'; '.join(note_parts)}")
+            for tag in rec.research_tags:
+                lines.append(f"KW  - {tag}")
             lines.append("ER  - ")
             lines.append("")
         output_path.write_text("\n".join(lines), encoding="utf-8")
@@ -87,7 +103,7 @@ class Exporter:
         output_path = Path(output_path)
         with output_path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["file_id", "title", "authors", "year", "doi", "keywords", "status", "relevance_score"])
+            writer.writerow(["file_id", "title", "authors", "year", "doi", "keywords", "status", "relevance_score", "research_tags", "quality_score", "needs_review"])
             for rec in records:
                 writer.writerow([
                     rec.file_id,
@@ -98,6 +114,9 @@ class Exporter:
                     "",  # keywords not on LiteratureRecord
                     rec.status.value,
                     "",  # relevance_score not on LiteratureRecord
+                    "; ".join(rec.research_tags) if rec.research_tags else "",
+                    rec.quality_score if rec.quality_score is not None else "",
+                    rec.needs_review,
                 ])
         return len(records)
 
@@ -114,6 +133,9 @@ class Exporter:
                 "year": rec.year,
                 "doi": rec.doi,
                 "status": rec.status.value,
+                "research_tags": rec.research_tags,
+                "quality_score": rec.quality_score,
+                "needs_review": rec.needs_review,
             })
         output_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         return len(records)

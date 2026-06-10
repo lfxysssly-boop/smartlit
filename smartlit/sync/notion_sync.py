@@ -129,6 +129,17 @@ class NotionSync:
         if "abstract" in fields and extracted_data and extracted_data.get("abstract_zh"):
             props["Abstract"] = {"rich_text": [{"text": {"content": extracted_data["abstract_zh"][:2000]}}]}
 
+        if "research_tags" in fields and hasattr(record, 'research_tags') and record.research_tags:
+            props["Research Tags"] = {
+                "multi_select": [{"name": tag} for tag in record.research_tags[:10]]
+            }
+
+        if "quality_score" in fields and hasattr(record, 'quality_score') and record.quality_score is not None:
+            props["Quality Score"] = {"number": record.quality_score}
+
+        if "needs_review" in fields and hasattr(record, 'needs_review'):
+            props["Needs Review"] = {"checkbox": bool(record.needs_review)}
+
         # Always add file_id as a hidden property for dedup
         props["file_id"] = {"rich_text": [{"text": {"content": record.file_id}}]}
 

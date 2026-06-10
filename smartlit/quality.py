@@ -40,6 +40,8 @@ class QualityReport:
     relevance_score: int = 0                # 0-10
     issues: list[str] = field(default_factory=list)
     needs_review: bool = False
+    suggestions: list[str] = field(default_factory=list)
+    citation_verification: dict[str, Any] = field(default_factory=lambda: {"valid_count": 0, "invalid_count": 0, "invalid_list": []})
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +54,8 @@ class QualityReport:
             "relevance_score": self.relevance_score,
             "issues": self.issues,
             "needs_review": self.needs_review,
+            "suggestions": self.suggestions,
+            "citation_verification": self.citation_verification,
         }
 
 
@@ -108,11 +112,13 @@ class QualityAssessor:
         abstract = knowledge.abstract_zh or ""
         if not abstract:
             report.issues.append("Missing Chinese abstract (abstract_zh is empty)")
+            report.suggestions.append("缺少中文摘要，建议补充摘要内容")
             return 0
         if len(abstract) < MIN_ABSTRACT_LENGTH:
             report.issues.append(
                 f"Abstract too short ({len(abstract)} chars < {MIN_ABSTRACT_LENGTH})"
             )
+            report.suggestions.append(f"摘要过短（当前 {len(abstract)} 字符，建议 >= {MIN_ABSTRACT_LENGTH}），建议补充摘要")
             return max(5, int(_WEIGHT_ABSTRACT * len(abstract) / MIN_ABSTRACT_LENGTH))
         return _WEIGHT_ABSTRACT
 
@@ -121,6 +127,7 @@ class QualityAssessor:
         findings = knowledge.key_findings
         if not findings:
             report.issues.append("No key findings extracted (possible extraction failure)")
+            report.suggestions.append("未提取到关键发现，建议检查提取结果或重新提取")
             return 0
         score = min(_WEIGHT_FINDINGS, len(findings) * 8)  # ~3 findings for full score
         # Penalize findings with empty evidence
@@ -128,6 +135,7 @@ class QualityAssessor:
         if empty_evidence:
             penalty = min(score, empty_evidence * 5)
             report.issues.append(f"{empty_evidence} finding(s) missing evidence")
+            report.suggestions.append(f"关键发现缺少证据支撑（{empty_evidence} 项），建议补充引用")
             score -= penalty
         return max(0, score)
 
@@ -136,9 +144,11 @@ class QualityAssessor:
         method = knowledge.methodology or ""
         if not method:
             report.issues.append("Missing methodology description")
+            report.suggestions.append("缺少研究方法描述，建议补充方法论章节")
             return 0
         if len(method) < 20:
             report.issues.append("Methodology description too brief")
+            report.suggestions.append("研究方法描述过于简短，建议补充详细方法论")
             return 5
         return _WEIGHT_METHOD
 
@@ -160,6 +170,7 @@ class QualityAssessor:
         if not all_cite_nums:
             # No citations at all — could be okay for some papers
             report.issues.append("No citations in key findings")
+            report.suggestions.append("关键发现中无引用，建议添加引用支撑")
             return 5  # partial credit
 
         if source_citations is None:
@@ -169,6 +180,11 @@ class QualityAssessor:
         # Cross-validate
         source_set = set(str(c) for c in source_citations)
         invalid = [c for c in all_cite_nums if str(c) not in source_set]
+        report.citation_verification = {
+            "valid_count": len(all_cite_nums) - len(invalid),
+            "invalid_count": len(invalid),
+            "invalid_list": invalid[:10],
+        }
         if invalid:
             ratio = 1 - len(invalid) / len(all_cite_nums)
             score = int(_WEIGHT_CITATIONS * ratio)
@@ -208,5 +224,6 @@ class QualityAssessor:
         rel = knowledge.relevance_score
         if rel <= 0:
             report.issues.append("Relevance score is 0 (model uncertain)")
+            report.suggestions.append("相关性评分为 0，建议检查提取内容是否与原文匹配")
             return 0
         return int(_WEIGHT_RELEVANCE * min(rel, 1.0))

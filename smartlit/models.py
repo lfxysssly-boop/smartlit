@@ -24,9 +24,9 @@ class ProcessingStatus(str, Enum):
 class Granularity(str, Enum):
     """Extraction granularity levels."""
 
-    ABSTRACT = "abstract"
+    MINIMAL = "minimal"
     FULL_TEXT = "full_text"
-    CUSTOM = "custom"
+    STANDARD = "standard"
 
 
 class LiteratureRecord(BaseModel):
@@ -48,6 +48,13 @@ class LiteratureRecord(BaseModel):
     classification_confidence: Optional[float] = None
     classification_method: Optional[str] = None
     last_stage: Optional[str] = None
+    # Phase 1: Quality assessment fields
+    quality_score: Optional[int] = None
+    quality_issues: list[str] = Field(default_factory=list)
+    needs_review: bool = False
+    # Phase 3 T3.1: Multi-dimensional classification fields
+    research_tags: list[str] = Field(default_factory=list)       # 研究方向标签（多标签）
+    archive_folder: Optional[str] = None                         # 用户归档路径
     error_message: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)

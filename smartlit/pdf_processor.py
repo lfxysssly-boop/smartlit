@@ -23,6 +23,16 @@ from smartlit.utils.logger import setup_logger
 
 logger: logging.Logger = setup_logger(__name__)
 
+# Per-backend file size (MB) and page count limits
+# (hard_limit, soft_limit) — hard: block, soft: warn
+_BACKEND_LIMITS: dict[str, dict[str, tuple[int | None, int | None]]] = {
+    "cloud_agent": {"size_mb": (10, 8), "pages": (20, 15)},
+    "cloud_v4":    {"size_mb": (200, 150), "pages": (200, 150)},
+    "local_cli":   {"size_mb": (None, 500), "pages": (None, 500)},
+    "local_python": {"size_mb": (None, 500), "pages": (None, 500)},
+    "markitdown":  {"size_mb": (50, 30), "pages": (None, None)},
+}
+
 
 @dataclass
 class ParseResult:
@@ -151,8 +161,8 @@ class PDFProcessor:
                 logger.error("File too large: %.1f MB (limit: %d MB) for %s",
                              size_mb, self.max_file_size_mb, pdf_path.name)
                 return False
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("PDF processing OSError: %s", exc)
 
         # Page count check (PDF only)
         if pdf_path.suffix.lower() == ".pdf":

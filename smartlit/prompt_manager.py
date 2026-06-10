@@ -1,4 +1,4 @@
-﻿"""Prompt template manager for SmartLit.
+"""Prompt template manager for SmartLit.
 
 Loads YAML prompt templates from a configurable directory, supports
 per-discipline templates and variable substitution via Jinja2 (optional)
@@ -119,6 +119,65 @@ class PromptManager:
         raw = tmpl["user_prompt_template"]
         return _render_string(raw, variables)
 
+
+
+    @staticmethod
+    def merge_templates(default_tmpl: dict[str, str], custom_tmpl: dict[str, str], mode: str = "append") -> dict[str, str]:
+        """Merge custom template into default according to *mode*.
+
+        Modes:
+        - append: custom content appended to default (current behavior)
+        - replace_empty: only fill empty fields in default with custom
+        - merge: custom overrides default for same-name fields
+        """
+        if mode == "append":
+            result = dict(default_tmpl)
+            for key, val in custom_tmpl.items():
+                if val and key in result:
+                    result[key] = (result[key] + "\n" + val) if result[key] else val
+                elif val:
+                    result[key] = val
+            return result
+
+        elif mode == "replace_empty":
+            result = dict(default_tmpl)
+            for key, val in custom_tmpl.items():
+                if val and key in result and not result[key].strip():
+                    result[key] = val
+                elif val and key not in result:
+                    result[key] = val
+            return result
+
+        elif mode == "merge":
+            result = dict(default_tmpl)
+            for key, val in custom_tmpl.items():
+                if val:
+                    result[key] = val
+            return result
+
+        else:
+            logger.warning("Unknown hybrid mode %r, falling back to append", mode)
+            return PromptManager.merge_templates(default_tmpl, custom_tmpl, "append")
+    @staticmethod
+    def load_custom(path) -> dict:
+        """Load a custom prompt from a file (.txt, .yaml, .md)."""
+        path_obj = Path(path) if not isinstance(path, Path) else path
+        if not path_obj.exists():
+            raise FileNotFoundError(f'Custom prompt file not found: {path_obj}')
+        content = path_obj.read_text(encoding='utf-8')
+        if path_obj.suffix in ('.yaml', '.yml'):
+            import yaml
+            data = yaml.safe_load(content)
+            if isinstance(data, dict):
+                return {
+                    'system_prompt': data.get('system_prompt', ''),
+                    'user_prompt_template': data.get('user_prompt_template', '{content}'),
+                }
+            raise ValueError('YAML prompt must be a dict')
+        return {
+            'system_prompt': content.strip(),
+            'user_prompt_template': '{content}',
+        }
 
 # ------------------------------------------------------------------
 # Rendering helpers
