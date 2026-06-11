@@ -471,9 +471,24 @@ class TestBBatchProcessing:
             _seed_papers(tmp_path, [f"batch_{i:03d}.pdf"])
         pipe = Pipeline(config=cfg, batch_size=10)
 
+        # Mock pipeline stages that don't need real execution for this test.
+        # This keeps the test focused on batch processing + memory management.
+        from smartlit.language_detector import DetectionResult
+        from smartlit.classifier import ClassificationResult
+
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=_make_knowledge()), \
-             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"):
+             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["scanned"] == 50

@@ -144,9 +144,9 @@ class TestBatchResourceCleanup:
         stats = PipelineStats()
 
         with patch.object(pipeline, "_process_concurrent") as mock_proc:
-            with patch("smartlit.pipeline.gc.collect") as mock_gc:
+            with patch.object(pipeline.memory_pool, "maybe_gc") as mock_gc:
                 pipeline._process_with_batches(records, stats)
 
-        # gc.collect should be called once per batch (3 batches)
+        # memory_pool.maybe_gc should be called once per batch (3 batches)
         assert mock_gc.call_count == 3
         assert stats.batches_processed == 3
