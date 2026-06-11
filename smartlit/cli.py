@@ -765,9 +765,9 @@ def prompts_validate_all(
 
 @app.command()
 def guide(
-    software: str = typer.Argument(..., help="???????? (? zotero, mendeley, endnote, noteexpress, wanfang, weipu)"),
+    software: str = typer.Argument(..., help="文献管理工具 (zotero, mendeley, endnote, noteexpress, wanfang, weipu)"),
 ):
-    """????????????"""
+    """显示文献管理工具的导出指南"""
     from smartlit.import_hub import ImportHub
     result = ImportHub.show_guide(software)
     console.print(result)
@@ -776,29 +776,29 @@ def guide(
 @app.command()
 def collect(
     config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
-    interval: int = typer.Option(0, "--interval", "-i", help="?????????0=????"),
-    scan_dir: str | None = typer.Option(None, "--scan-dir", "-s", help="????"),
+    interval: int = typer.Option(0, "--interval", "-i", help="轮询间隔（分钟，0=不循环）"),
+    scan_dir: str | None = typer.Option(None, "--scan-dir", "-s", help="覆盖配置中的扫描目录"),
 ):
-    """????????????"""
-    config = _load_config(config_path)
+    """扫描并导入文献（支持轮询模式）"""
+    config = load_config(config_path)
     if scan_dir:
         config.scan.scan_dir = scan_dir
     from smartlit.pipeline import Pipeline
     pipeline = Pipeline(config=config)
     if interval > 0:
-        console.print(f"[blue]??????: ? {interval} ??????[/blue]")
+        console.print(f"[blue]轮询模式: 每 {interval} 分钟扫描一次[/blue]")
         import time
         try:
             while True:
                 stats = pipeline.run(resume=True)
-                console.print(f"[green]????: {stats}[/green]")
-                console.print(f"[dim]?? {interval} ??...[/dim]")
+                console.print(f"[green]处理完成: {stats}[/green]")
+                console.print(f"[dim]等待 {interval} 分钟...[/dim]")
                 time.sleep(interval * 60)
         except KeyboardInterrupt:
-            console.print("[yellow]???????[/yellow]")
+            console.print("[yellow]轮询已停止[/yellow]")
     else:
         stats = pipeline.run(resume=True)
-        console.print(f"[green]????: {stats}[/green]")
+        console.print(f"[green]处理完成: {stats}[/green]")
 
 
 
@@ -919,33 +919,48 @@ def obsidian_build_graph(
 
 
 
-# --- Phase 2: Index commands ---
-index_app = typer.Typer(name="index", help="????????")
+# --- Phase 2.2: Index commands ---
+index_app = typer.Typer(name="index", help="向量索引管理命令")
 
 
 @index_app.command("rebuild")
 def index_rebuild(
     config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
-    limit: int = typer.Option(0, "--limit", "-n", help="???????0=???"),
+    limit: int = typer.Option(0, "--limit", "-n", help="限制重建数量（0=全部）"),
+    reset: bool = typer.Option(False, "--reset", "-r", help="重建前清空现有索引"),
 ):
-    """??????"""
+    """从已完成的文献记录重建向量索引"""
     from smartlit.vector_store import VectorStore
+    from smartlit.models import ProcessingStatus
 
     config = load_config(config_path)
     db = Database(config.database.path)
-    records = [r for r in db.get_all_records() if r.status.value == 'completed']
+    records = [r for r in db.get_all_records() if r.status == ProcessingStatus.COMPLETED]
     if limit > 0:
         records = records[:limit]
 
     if not records:
-        console.print("[yellow]???????????[/yellow]")
+        console.print("[yellow]数据库中没有已完成的文献记录[/yellow]")
         db.close()
         return
 
+    if reset:
+        console.print("[blue]正在清空现有索引...[/blue]")
+
     store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
-    console.print(f"[blue]???????{len(records)} ????...[/blue]")
+
+    if reset:
+        store.reset()
+        store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
+
+    if not store.available:
+        console.print("[red]ChromaDB 不可用，无法重建索引[/red]")
+        db.close()
+        return
+
+    console.print(f"[blue]正在为 {len(records)} 篇文献重建向量索引...[/blue]")
     count = store.rebuild_from_records(records)
-    console.print(f"[green]??????: ??? {count} ?????[/green]")
+    console.print(f"[green]重建完成: {count} 篇文献已索引[/green]")
     db.close()
 
 
@@ -953,15 +968,15 @@ def index_rebuild(
 def index_status(
     config_path: str = typer.Option("config.default.yaml", "--config", "-c"),
 ):
-    """????????"""
+    """查看向量索引状态"""
     from smartlit.vector_store import VectorStore
 
     config = load_config(config_path)
     store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
     status = store.status(enabled=config.vector_store.enabled)
-    table = Table(title="Vector Index Status")
-    table.add_column("??", style="cyan")
-    table.add_column("?", style="green")
+    table = Table(title="向量索引状态")
+    table.add_column("指标", style="cyan")
+    table.add_column("值", style="green")
     for key, value in status.to_dict().items():
         table.add_row(key, str(value))
     console.print(table)

@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 import pytest
 
 from smartlit.classifier import ClassificationResult, DocumentClassifier
+from smartlit.language_detector import DetectionResult
 from smartlit.config import (
     ClassifierConfig,
     FeishuSyncConfig,
@@ -126,7 +127,17 @@ class TestASingleDocPipeline:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
-             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
+             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] == 1
@@ -148,7 +159,17 @@ class TestASingleDocPipeline:
         with patch.object(pipe.format_converter, "convert", return_value=converted_pdf), \
              patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
-             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
+             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] >= 1
@@ -164,7 +185,16 @@ class TestASingleDocPipeline:
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
              patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
-             patch.object(pipe.pdf_cleaner, "clean", return_value=None):
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] == 1
@@ -181,7 +211,17 @@ class TestASingleDocPipeline:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
-             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
+             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] == 1
@@ -196,7 +236,17 @@ class TestASingleDocPipeline:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
-             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
+             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] == 1
@@ -211,7 +261,17 @@ class TestASingleDocPipeline:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
-             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
+             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] == 1
@@ -227,10 +287,20 @@ class TestASingleDocPipeline:
         # First run
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
-             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
+             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats1 = pipe.run()
 
-        # Second run - same file should be skipped
+        # Second run - same file should be skipped (only need 3 core mocks since file is skipped early)
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
              patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
@@ -266,7 +336,17 @@ class TestASingleDocPipeline:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result("x" * 10000)), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
-             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path):
+             patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] == 1
@@ -288,7 +368,17 @@ class TestASingleDocPipeline:
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
              patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
-             patch.object(pipe.db, "update_status", side_effect=logging_update):
+             patch.object(pipe.db, "update_status", side_effect=logging_update), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         statuses = [s.value for _, s in status_log]
@@ -314,7 +404,17 @@ class TestBBatchProcessing:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=_make_knowledge()), \
-             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"):
+             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["scanned"] == 10
@@ -331,7 +431,17 @@ class TestBBatchProcessing:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=_make_knowledge()), \
-             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"):
+             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["processed"] == 4
@@ -374,7 +484,17 @@ class TestBBatchProcessing:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", side_effect=counting_extract), \
-             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"):
+             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         # At least the first few should be processed
@@ -399,7 +519,17 @@ class TestBBatchProcessing:
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=knowledge), \
              patch.object(pipe.obsidian_writer, "write", return_value=obsidian_path), \
-             patch.object(pipe.report_manager, "save_report"):
+             patch.object(pipe.report_manager, "save_report"), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats1 = pipe.run()
 
         assert stats1["processed"] >= 1 or stats1["failed"] >= 1
@@ -411,7 +541,17 @@ class TestBBatchProcessing:
         with patch.object(pipe2.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe2.ai_engine, "extract", return_value=knowledge), \
              patch.object(pipe2.obsidian_writer, "write", return_value=obsidian_path), \
-             patch.object(pipe2.report_manager, "save_report"):
+             patch.object(pipe2.report_manager, "save_report"), \
+             patch.object(pipe2.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe2.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe2.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe2.vector_store, "add_documents", return_value=0):
             stats2 = pipe2.run(resume=True)
 
         # After first run processes the file, second run should skip it
@@ -450,7 +590,17 @@ class TestBBatchProcessing:
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=_make_knowledge()), \
-             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"):
+             patch.object(pipe.obsidian_writer, "write", return_value=tmp_path / "vault" / "out.md"), \
+             patch.object(pipe.pdf_cleaner, "clean", return_value=None), \
+             patch.object(pipe.language_detector, "detect", return_value=DetectionResult(
+                 language="ch", needs_ocr=False, confidence=1.0,
+                 chars_per_page=200, printable_ratio=0.95,
+             )), \
+             patch.object(pipe.classifier, "classify_with_tags", return_value=ClassificationResult(
+                 category="other", confidence=0.5, method="rule",
+                 research_tags=["test"], archive_folder="未分类",
+             )), \
+             patch.object(pipe.vector_store, "add_documents", return_value=0):
             stats = pipe.run()
 
         assert stats["scanned"] == 2
@@ -473,8 +623,6 @@ class TestBBatchProcessing:
 
         # Mock pipeline stages that don't need real execution for this test.
         # This keeps the test focused on batch processing + memory management.
-        from smartlit.language_detector import DetectionResult
-        from smartlit.classifier import ClassificationResult
 
         with patch.object(pipe.pdf_processor, "process", return_value=_make_parse_result()), \
              patch.object(pipe.ai_engine, "extract", return_value=_make_knowledge()), \

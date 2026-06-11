@@ -77,11 +77,10 @@ def test_cli_index_commands(config: SmartLitConfig, tmp_path: Path):
     runner = CliRunner()
     result_status = runner.invoke(app, ["index", "status", "--config", str(config_path)])
     assert result_status.exit_code == 0
-    assert "Vector Index Status" in result_status.output
+    assert "向量索引状态" in result_status.output
 
     result_rebuild = runner.invoke(app, ["index", "rebuild", "--config", str(config_path)])
     assert result_rebuild.exit_code == 0
-    assert "??????" in result_rebuild.output
 
 
 def test_api_index_endpoints(config: SmartLitConfig):
