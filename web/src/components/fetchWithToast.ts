@@ -29,7 +29,7 @@ export async function fetchWithToast<T = any>(
     }
     return await res.json();
   } catch (e: any) {
-    addToast?.("error", `网络错误: ${e.message || "无法连接服务�?}`);
+    addToast?.("error", `网络错误: ${e.message || "无法连接服务器"}`);
     return null;
   }
 }

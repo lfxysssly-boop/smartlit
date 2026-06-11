@@ -111,6 +111,13 @@ def create_app(
         ):
             raise HTTPException(status_code=401, detail="Unauthorized")
 
+    def _sanitize_str(value: str, max_len: int = 256) -> str:
+        """Strip whitespace, control chars, and truncate.
+        Basic XSS prevention for user-facing string inputs.
+        """
+        cleaned = "".join(c for c in value if c.isprintable() or c in ("\n", "\r", "\t"))
+        return cleaned.strip()[:max_len]
+
     @app.middleware("http")
     async def rate_limit_middleware(request: Request, call_next):
         client_ip = request.client.host if request.client else "unknown"
@@ -128,6 +135,56 @@ def create_app(
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["X-XSS-Protection"] = "1; mode=block"
         return response
+
+    @app.middleware("http")
+    async def max_body_size_middleware(request: Request, call_next):
+        content_length = request.headers.get("content-length")
+        if content_length:
+            size = int(content_length)
+            max_bytes = 50 * 1024 * 1024  # 50 MB
+            if size > max_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request body too large: {size} bytes (max {max_bytes})"}
+                )
+        return await call_next(request)
+
+    # --- Unified error response ---
+
+    class ErrorDetail(BaseModel):
+        code: str
+        message: str
+
+    class APIErrorResponse(BaseModel):
+        success: bool = False
+        error: ErrorDetail
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(request: Request, exc: HTTPException):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "success": False,
+                "error": {
+                    "code": f"HTTP_{exc.status_code}",
+                    "message": str(exc.detail),
+                },
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def general_exception_handler(request: Request, exc: Exception):
+        logger.exception("Unhandled exception on %s %s", request.method, request.url)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "Internal server error",
+                },
+            },
+        )
 
     # --- Request/Response models ---
 
@@ -230,6 +287,7 @@ def create_app(
     @app.get("/status/{file_id}", response_model=StatusResponse,
              dependencies=[Depends(_check_auth)])
     def get_status(file_id: str):
+        file_id = _sanitize_str(file_id, 64)
         pipe = _get_pipeline()
         record = pipe.db.get_record(file_id)
         if record is None:
@@ -327,10 +385,35 @@ def create_app(
             while True:
                 pipe = _get_pipeline()
                 counts = pipe.db.get_status_counts()
+                pg = pipe.progress
+
+                # Determine active processing state
+                total = sum(counts.values())
+                completed = counts.get("completed", 0)
+                failed = counts.get("failed", 0)
+                pending = counts.get("pending", 0)
+                in_progress = completed > 0 or pg.get("current_file") is not None
+
+                # Estimate remaining time
+                elapsed = None
+                eta_seconds = None
+                if pg.get("started_at"):
+                    elapsed = time.time() - pg["started_at"]
+                    if completed > 0 and pending + (total - completed - failed) > 0:
+                        rate = elapsed / completed
+                        remaining = pending + (total - completed - failed)
+                        eta_seconds = rate * max(remaining, 1)
+
                 await websocket.send_json({
                     "type": "progress",
+                    "active": in_progress,
                     "counts": counts,
-                    "total": sum(counts.values()),
+                    "total": total,
+                    "current_file": pg.get("current_file"),
+                    "current_stage": pg.get("current_stage"),
+                    "elapsed_seconds": round(elapsed, 1) if elapsed else None,
+                    "eta_seconds": round(eta_seconds, 1) if eta_seconds else None,
+                    "memory": pg.get("memory"),
                 })
                 await asyncio.sleep(2)
         except WebSocketDisconnect:
@@ -368,6 +451,7 @@ def create_app(
     @app.post("/records/{file_id}/classify", dependencies=[Depends(_check_auth)])
     def classify_record(file_id: str, force: bool = False):
         """Classify a single record."""
+        file_id = _sanitize_str(file_id, 64)
         from smartlit.classifier import DocumentClassifier
         db = Database(config.database.path)
         record = db.get_record(file_id)
@@ -384,6 +468,7 @@ def create_app(
     @app.post("/records/{file_id}/sync", dependencies=[Depends(_check_auth)])
     def sync_record(file_id: str):
         """Sync a single record to Obsidian."""
+        file_id = _sanitize_str(file_id, 64)
         from smartlit.obsidian_output import ObsidianWriter
         db = Database(config.database.path)
         record = db.get_record(file_id)
@@ -413,6 +498,19 @@ def create_app(
         """Get scheduler status."""
         return {"enabled": False, "running": False, "max_consecutive_errors": 3, "jobs": []}
 
+    @app.post("/scheduler/start", dependencies=[Depends(_check_auth)])
+    def scheduler_start():
+        """Start the scheduled scan job."""
+        try:
+            from smartlit.scheduler import Scheduler
+        except ImportError:
+            raise HTTPException(status_code=500, detail="APScheduler not installed")
+        if config.scheduler.enabled:
+            scheduler = Scheduler(config=config, pipeline=_get_pipeline())
+            scheduler.start()
+            return {"success": True, "data": {"status": "started"}}
+        return {"success": True, "data": {"status": "disabled", "message": "Scheduler is disabled in config"}}
+
     # --- Pipeline control ---
 
     @app.post("/pipeline/pause", dependencies=[Depends(_check_auth)])
@@ -422,6 +520,17 @@ def create_app(
             pipe.pause()
             return {"success": True, "data": {"status": "paused"}}
         return {"status": "no_controller"}
+
+    @app.post("/pipeline/run", dependencies=[Depends(_check_auth)])
+    def pipeline_run(resume: bool = False, retry_failed: bool = False):
+        """Run the full pipeline: scan directory + process all files."""
+        pipe = _get_pipeline()
+        try:
+            stats = pipe.run(resume=resume, retry_failed=retry_failed)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Pipeline run failed: {e}")
+        _invalidate_stats_cache()
+        return {"success": True, "data": stats}
 
     @app.post("/pipeline/resume", dependencies=[Depends(_check_auth)])
     def pipeline_resume():
@@ -464,7 +573,13 @@ def create_app(
                 db.update_status(record.file_id, record.status, category=result.category)
                 classified += 1
         db.close()
+        _invalidate_stats_cache()
         return {"success": True, "data": {"total": len(records), "classified": classified}}
+
+    @app.post("/classify/reclassify", dependencies=[Depends(_check_auth)])
+    def reclassify_records(force: bool = True):
+        """Reclassify all records (same as batch classify with force)."""
+        return classify_batch(force=force)
 
     @app.get("/classify/status")
     def classify_status():
@@ -487,7 +602,21 @@ def create_app(
         """Trigger import scan."""
         pipe = _get_pipeline()
         result = pipe.scan()
+        _invalidate_stats_cache()
         return {"success": True, "data": result}
+
+    @app.get("/import/stats")
+    def import_stats():
+        """Get import hub statistics."""
+        db = Database(config.database.path)
+        records = db.get_all_records()
+        total = len(records)
+        by_format = {}
+        for r in records:
+            ext = Path(r.original_path).suffix.lower() if hasattr(r, 'original_path') else "unknown"
+            by_format[ext] = by_format.get(ext, 0) + 1
+        db.close()
+        return {"success": True, "data": {"total": total, "by_format": by_format}}
 
     @app.get("/import/guides")
     def import_guides():
@@ -497,6 +626,7 @@ def create_app(
     @app.get("/import/guide/{name}")
     def import_guide(name: str):
         """Get specific import guide."""
+        name = _sanitize_str(name, 64)
         guides = {"pdf": "Place PDF files in scan directory", "bibtex": "Import .bib files", "ris": "Import .ris files", "zotero": "Connect Zotero library"}
         if name not in guides:
             raise HTTPException(status_code=404, detail="Guide not found")
@@ -529,6 +659,17 @@ def create_app(
         pm = PromptManager()
         results = pm.validate_all() if hasattr(pm, "validate_all") else {"valid": True, "issues": []}
         return {"success": True, "data": {"results": results}}
+
+    @app.get("/prompts/{name}")
+    def get_prompt(name: str):
+        """Get a specific prompt template by name."""
+        name = _sanitize_str(name, 128)
+        from smartlit.prompt_manager import PromptManager
+        pm = PromptManager()
+        template = pm.get_template(name) if hasattr(pm, "get_template") else None
+        if not template:
+            raise HTTPException(status_code=404, detail=f"Template not found: {name}")
+        return {"success": True, "data": template}
 
     # --- Config ---
 
@@ -568,7 +709,9 @@ def create_app(
 
     @app.get("/stats")
     def stats():
-        """Get database statistics."""
+        """Get database statistics (cached, invalidated on process)."""
+        if not _stats_cache["dirty"] and _stats_cache["data"] is not None:
+            return {"success": True, "data": _stats_cache["data"]}
         db = Database(config.database.path)
         counts = db.get_status_counts()
         all_records = db.get_all_records()
@@ -578,7 +721,10 @@ def create_app(
             if r.category:
                 categories[r.category] = categories.get(r.category, 0) + 1
         db.close()
-        return {"success": True, "data": {"total_records": total, "status_counts": counts, "categories": categories}}
+        data = {"total_records": total, "status_counts": counts, "categories": categories}
+        _stats_cache["data"] = data
+        _stats_cache["dirty"] = False
+        return {"success": True, "data": data}
 
     # --- RAG ---
 
@@ -592,11 +738,12 @@ def create_app(
     def rag_query_post(body: RagQueryRequest):
         """RAG QA query."""
         from smartlit.rag_engine import RAGEngine
-        if not body.question.strip():
+        question = _sanitize_str(body.question, 2000)
+        if not question:
             raise HTTPException(status_code=400, detail="Question is required")
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
         engine = RAGEngine(vector_store=store, config=config)
-        result = engine.query(question=body.question, scope=body.scope, top_k=body.top_k, include_sources=body.include_sources)
+        result = engine.query(question=question, scope=body.scope, top_k=body.top_k, include_sources=body.include_sources)
         return {"success": True, "data": result}
 
     @app.get("/rag/query")

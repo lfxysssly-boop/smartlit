@@ -17,12 +17,6 @@ from smartlit.llm_utils import call_llm
 
 logger = setup_logger("smartlit.synthesis_engine")
 
-try:
-    from litellm import completion as litellm_completion
-    _LITELLM_AVAILABLE = True
-except ImportError:
-    _LITELLM_AVAILABLE = False
-
 # Synthesis type definitions
 SYNTHESIS_TYPES: dict[str, dict[str, str]] = {
     "research_status": {

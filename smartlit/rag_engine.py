@@ -19,12 +19,6 @@ from smartlit.llm_utils import call_llm
 
 logger = setup_logger("smartlit.rag_engine")
 
-try:
-    from litellm import completion as litellm_completion
-    _LITELLM_AVAILABLE = True
-except ImportError:
-    _LITELLM_AVAILABLE = False
-
 # --- Prompt templates (Chinese academic) ---
 _RAG_PROMPT_ZH = """你是 SmartLit 学术文献分析助手。请根据以下检索到的文献片段回答用户问题。
 
