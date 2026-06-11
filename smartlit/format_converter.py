@@ -221,7 +221,24 @@ class FormatConverter:
     def _convert_caj_native(
         self, file_path: Path, output_path: Path
     ) -> Path | None:
-        """CAJ → PDF via caj2pdf CLI subprocess."""
+        """CAJ → PDF via caj2pdf CLI subprocess.
+
+        Detects CAJ variant first (7.x/6.x/ZIP/encrypted) and
+        only attempts native conversion for supported versions.
+        Unsupported variants get guidance in the conversion report.
+        """
+        try:
+            from smartlit.parsers.caj_parser import detect_caj_variant, get_conversion_guidance
+            variant = detect_caj_variant(file_path)
+            if variant is not None:
+                logger.info("CAJ variant: %s (supported=%s)", variant.name, variant.is_supported)
+                if not variant.is_supported:
+                    guidance = get_conversion_guidance(variant)
+                    logger.warning("Unsupported CAJ variant: %s — %s", variant.name, guidance)
+                    return None
+        except ImportError:
+            logger.debug("CAJ parser not available, proceeding without variant detection")
+
         caj2pdf_path = self._find_caj2pdf()
         if caj2pdf_path is None:
             logger.debug("caj2pdf not found, skipping native CAJ conversion")

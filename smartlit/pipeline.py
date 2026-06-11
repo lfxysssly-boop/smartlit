@@ -444,6 +444,8 @@ class Pipeline:
             return
 
         record.mineru_output_path = parse_result.raw_path
+        # Capture page count from parse result for RAG citations
+        _pages = parse_result.metadata.get("pages", 0) if parse_result.metadata else 0
         self.db.upsert_record(record)
         report.record_stage_end("stage_5_pdf_parse")
 
@@ -565,6 +567,7 @@ class Pipeline:
                             "year": record.year,
                             "doi": record.doi,
                             "category": record.category,
+                            "pages": _pages,
                             "source": "pipeline_increment",
                         }
                     ],

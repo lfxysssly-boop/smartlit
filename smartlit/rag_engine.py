@@ -188,13 +188,16 @@ class RAGEngine:
             title = meta.get("title", f"Source {i}")
             distance = r.get("distance", 0.0) or 0.0
             relevance = max(0.0, min(1.0, 1.0 - distance))
+            pages = meta.get("pages", 0)
 
-            sources_text_parts.append(f"[{i}] {title}\n{doc}")
+            page_ref = f" ({pages} pages)" if pages else ""
+            sources_text_parts.append(f"[{i}] {title}{page_ref}\n{doc}")
             source_items.append({
                 "index": i,
                 "title": title,
                 "excerpt": doc[:300],
                 "relevance": round(relevance, 3),
+                "pages": pages,
                 "id": r.get("id", ""),
             })
 

@@ -14,6 +14,7 @@ Design goals
 
 from __future__ import annotations
 
+import atexit
 import gc
 import shutil
 import threading
@@ -134,6 +135,8 @@ class VectorStore:
         self._closed = False
         self._batch_size = max(1, min(batch_size, 500))
         self._perf = _PerfStats()
+        atexit.register(self.close)
+        self._atexit_registered = True
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -183,6 +186,13 @@ class VectorStore:
             self._collection = None
             self._client = None
         logger.debug("VectorStore closed")
+
+    def __del__(self) -> None:
+        """Fallback: ensure resources are released during GC (P0-11)."""
+        try:
+            self.close()
+        except Exception:
+            pass  # Never raise during garbage collection
 
     @property
     def available(self) -> bool:
