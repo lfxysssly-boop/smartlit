@@ -1,4 +1,4 @@
-"""Pipeline orchestrator for SmartLit (Phase 2.1 enhanced).
+"""Pipeline orchestrator for SmartLit (Phase 2.1 enhanced + P0-12 MemoryPool).
 
 Orchestrates the full literature processing pipeline:
     scan -> dedup -> format convert -> quality validate -> PDF clean
@@ -6,7 +6,6 @@ Orchestrates the full literature processing pipeline:
 """
 from __future__ import annotations
 
-import gc
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -40,6 +39,7 @@ from smartlit.pipeline_controller import PipelineController, PipelineState
 from smartlit.sync import SyncManager
 from smartlit.utils.logger import setup_logger
 from smartlit.utils.validators import validate_citation_format
+from smartlit.memory_pool import MemoryPool
 
 logger = setup_logger("smartlit.pipeline")
 
@@ -175,6 +175,10 @@ class Pipeline:
         self.vector_store = VectorStore(
             store_path=self.config.vector_store.path,
             collection_name=self.config.vector_store.collection,
+            batch_size=self.config.vector_store.batch_size,
+        )
+        self.memory_pool = MemoryPool(
+            memory_limit_mb=self.config.mineru.memory_limit_mb,
         )
         self.progress = self._empty_progress(len(self.db.get_all_records()))
         self.batch_size = batch_size
@@ -282,6 +286,15 @@ class Pipeline:
         if self.controller:
             self.controller.stop()
 
+        # Close VectorStore gracefully
+        try:
+            self.vector_store.close()
+        except Exception:
+            logger.debug("VectorStore close failed", exc_info=True)
+
+        # Record memory stats
+        mem_stats = self.memory_pool.stats.to_dict()
+
         logger.info(
             "Pipeline complete: scanned=%d, new=%d, processed=%d, failed=%d, "
             "converted=%d, validation_failed=%d, needs_manual=%d",
@@ -293,7 +306,10 @@ class Pipeline:
             stats.validation_failed,
             stats.needs_manual,
         )
-        return stats.__dict__
+
+        result = stats.__dict__
+        result["memory"] = mem_stats
+        return result
 
     def _process_batches(
         self,
@@ -314,11 +330,13 @@ class Pipeline:
         total_batches: int,
     ) -> None:
         """Process batches without rich progress bar."""
+        self.memory_pool.record_baseline()
         for idx, batch in enumerate(batches, 1):
             logger.info("Processing batch %d/%d (%d records)", idx, total_batches, len(batch))
             self._process_concurrent(batch, stats)
             stats.batches_processed += 1
-            gc.collect()
+            self.memory_pool.maybe_gc()
+            self.memory_pool.record_batch()
 
     def _process_batches_with_progress(
         self,
@@ -327,6 +345,7 @@ class Pipeline:
         total_batches: int,
     ) -> None:
         """Process batches with rich progress bar."""
+        self.memory_pool.record_baseline()
         with Progress(
             TextColumn("[bold blue]{task.description}"),
             BarColumn(),
@@ -340,7 +359,8 @@ class Pipeline:
                 self._process_concurrent(batch, stats)
                 stats.batches_processed += 1
                 progress.advance(task)
-                gc.collect()
+                self.memory_pool.maybe_gc()
+                self.memory_pool.record_batch()
 
     # ------------------------------------------------------------------
     # Internal helpers

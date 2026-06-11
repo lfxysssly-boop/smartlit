@@ -6,8 +6,8 @@ SmartLit automates the full lifecycle of academic literature: scanning, deduplic
 
 ## Features
 
-- **Automated Pipeline**: scan → dedup → convert → validate → clean → detect → parse → extract → assess → classify → save → sync
-- **RAG Question-Answering**: 3-layer anti-hallucination with source verification
+- **9-Stage Automated Pipeline**: scan+dedup → convert → validate → clean → detect → parse → extract → assess → classify → save+sync
+- **RAG Question-Answering**: 4-layer Self-RAG with retrieval decision, relevance verification, fact verification, and usefulness check
 - **Knowledge Synthesis**: 4 types of academic synthesis with citation verification
 - **Multi-format Support**: PDF, Word, LaTeX, Markdown, HTML
 - **Obsidian Integration**: Auto-generate structured notes with metadata
@@ -109,6 +109,12 @@ web/                # React frontend (Vite)
 
 MIT — See [LICENSE](LICENSE) for details.
 
+### Third-Party Licenses
+
+**PyMuPDF (fitz)**: This software uses PyMuPDF (AGPL-3.0 licensed) for PDF operations including page count detection, text extraction, border cropping, and blank page removal. If you modify and distribute PyMuPDF-covered code, your work must be licensed under AGPL-3.0. For commercial use without AGPL obligations, obtain a separate license from Artifex Software.
+
+Other dependencies are used under their respective open-source licenses (MIT, Apache 2.0, BSD).
+
 
 ## Format Support Notes
 
@@ -120,7 +126,7 @@ The following Chinese academic formats require conversion before processing:
 
 | Format | Source | Status | Recommendation |
 |--------|--------|--------|----------------|
-| `.caj` | CNKI (中国知网) | No open-source parser available | **Export as PDF from CNKI** |
+| `.caj` | CNKI (中国知网) | **caj2pdf CLI** (Tier 1), LibreOffice (Tier 2), stub fallback (Tier 3) | Install `caj2pdf` via GitHub for best results |
 | `.nh` | CNKI rare format | No open-source parser available | **Export as PDF from CNKI** |
 | `.kdh` | CNKI rare format | No open-source parser available | **Export as PDF from CNKI** |
 | `.wd` | Wanfang (万方数据) | Proprietary binary | **Export as RIS/BibTeX from Wanfang website** |

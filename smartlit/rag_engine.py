@@ -1,9 +1,10 @@
-﻿"""RAG Question-Answering engine for SmartLit (Phase 3 P3.4).
+"""RAG Question-Answering engine for SmartLit (Phase 3 P3.4, upgraded P0-10).
 
-Three-layer anti-hallucination:
-  1. Retrieval: fetch relevant fragments from ChromaDB with source metadata
-  2. Generation: LLM must cite source numbers [1] [2] etc.
-  3. Verification: post-generation check that citations actually exist
+Four-layer Self-RAG anti-hallucination:
+  1. Retrieval Decision — is the question relevant to the literature KB?
+  2. Retrieval + Relevance — fetch + filter relevant fragments from ChromaDB
+  3. Fact Verification — LLM checks each claim against cited sources
+  4. Usefulness Check — does the answer actually address the question?
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ try:
 except ImportError:
     _LITELLM_AVAILABLE = False
 
-# --- Prompt template (Chinese academic) ---
+# --- Prompt templates (Chinese academic) ---
 _RAG_PROMPT_ZH = """你是 SmartLit 学术文献分析助手。请根据以下检索到的文献片段回答用户问题。
 
 检索结果:
@@ -53,9 +54,65 @@ Requirements:
 4. Maintain academic rigor
 """
 
+# --- Fact verification prompt ---
+_FACT_VERIFY_PROMPT_ZH = """你是一名学术评审。请验证以下回答中的每个论断是否被提供的文献来源支持。
+
+回答:
+{answer}
+
+文献来源:
+{sources}
+
+请逐一检查回答中的每个标注了来源编号（如[1]、[2]等）的论断，判断：
+1. 该论断是否在对应的文献来源中出现
+2. 是否有任何论断没有来源支持（编造）
+3. 是否有任何来源编号指向不存在的文献
+
+以JSON格式输出：{{"verified": true/false, "hallucination_count": 0, "issues": ["问题1", "问题2"]}}
+"""
+
+_FACT_VERIFY_PROMPT_EN = """You are an academic reviewer. Verify whether each claim in the answer below is supported by the provided sources.
+
+Answer:
+{answer}
+
+Sources:
+{sources}
+
+For each claim with a source number reference (e.g. [1], [2]), check:
+1. Whether the claim is actually present in the cited source
+2. Whether any claims lack source support (hallucination)
+3. Whether any source numbers reference non-existent sources
+
+Output as JSON: {{"verified": true/false, "hallucination_count": 0, "issues": ["issue1", "issue2"]}}
+"""
+
+# --- Domain keywords for retrieval decision ---
+_ACADEMIC_KEYWORDS_ZH = {
+    "研究", "论文", "文献", "实验", "方法", "算法", "模型", "分析",
+    "对比", "综述", "理论", "应用", "系统", "技术", "方案", "框架",
+    "数据", "结果", "结论", "方法", "实验", "调查", "评估", "性能",
+    "优化", "设计", "实现", "机制", "影响", "因素", "特征", "趋势",
+}
+
+_ACADEMIC_KEYWORDS_EN = {
+    "research", "paper", "study", "experiment", "method", "algorithm",
+    "model", "analysis", "compare", "survey", "theory", "application",
+    "system", "technique", "approach", "framework", "data", "result",
+    "conclusion", "evaluation", "performance", "optimization", "design",
+    "implementation", "mechanism", "impact", "factor", "feature",
+}
+
 
 class RAGEngine:
-    """RAG question-answering engine backed by ChromaDB + LiteLLM."""
+    """RAG question-answering engine backed by ChromaDB + LiteLLM.
+
+    Four-layer Self-RAG architecture:
+      Layer 1 — Retrieval Decision (is the question on-topic?)
+      Layer 2 — Retrieval + Relevance filtering
+      Layer 3 — Generation + Fact verification
+      Layer 4 — Usefulness check
+    """
 
     def __init__(
         self,
@@ -68,19 +125,40 @@ class RAGEngine:
     def query(
         self,
         question: str,
-        scope: str = "all",  # TODO: scope filtering not yet implemented; reserved for future per-collection queries
+        scope: str = "all",
         top_k: int = 5,
         include_sources: bool = True,
         language: str = "zh",
     ) -> dict[str, Any]:
-        """Execute a RAG query with three-layer anti-hallucination.
+        """Execute a RAG query with four-layer Self-RAG anti-hallucination.
 
         Returns dict with keys:
-            query_id, answer, confidence, sources, model, tokens_used
+            query_id, answer, confidence, layers, sources, model, tokens_used
         """
         query_id = str(uuid.uuid4())[:8]
 
-        # --- Layer 1: Retrieval ---
+        # ------------------------------------------------------------------
+        # Layer 1: Retrieval Decision
+        # ------------------------------------------------------------------
+        decision = self._retrieval_decision(question, language)
+        if not decision["should_retrieve"]:
+            msg_zh = ("问题不在当前文献知识库的覆盖范围内。"
+                      "请提出与已索引文献相关的问题（如研究方法、实验结果、理论分析等）。")
+            msg_en = ("The question is outside the scope of the current literature knowledge base. "
+                      "Please ask questions related to indexed literature.")
+            return {
+                "query_id": query_id,
+                "answer": msg_zh if language == "zh" else msg_en,
+                "confidence": 0.0,
+                "layers": {"retrieval_decision": decision},
+                "sources": [],
+                "model": "none",
+                "tokens_used": 0,
+            }
+
+        # ------------------------------------------------------------------
+        # Layer 2: Retrieval + Relevance verification
+        # ------------------------------------------------------------------
         results = self.vector_store.query(query_text=question, top_k=top_k)
 
         if not results:
@@ -88,6 +166,20 @@ class RAGEngine:
                 "query_id": query_id,
                 "answer": "未在知识库中找到与问题相关的文献内容。请先处理并索引相关文献。",
                 "confidence": 0.0,
+                "layers": {"retrieval_decision": decision, "relevance": {"found": False}},
+                "sources": [],
+                "model": "none",
+                "tokens_used": 0,
+            }
+
+        # Relevance filtering — drop results with very high distance
+        results = self._filter_relevant(results, threshold=0.85)
+        if not results:
+            return {
+                "query_id": query_id,
+                "answer": "检索到的文献内容与问题相关性不足，请尝试更精确的提问。",
+                "confidence": 0.0,
+                "layers": {"retrieval_decision": decision, "relevance": {"found": False, "filtered": True}},
                 "sources": [],
                 "model": "none",
                 "tokens_used": 0,
@@ -100,8 +192,8 @@ class RAGEngine:
             doc = r.get("document", "")
             meta = r.get("metadata", {})
             title = meta.get("title", f"Source {i}")
-            relevance = 1.0 - r.get("distance", 0.0)  # convert distance to relevance
-            relevance = max(0.0, min(1.0, relevance))
+            distance = r.get("distance", 0.0) or 0.0
+            relevance = max(0.0, min(1.0, 1.0 - distance))
 
             sources_text_parts.append(f"[{i}] {title}\n{doc}")
             source_items.append({
@@ -114,19 +206,47 @@ class RAGEngine:
 
         sources_text = "\n\n".join(sources_text_parts)
 
-        # --- Layer 2: Generation ---
+        # ------------------------------------------------------------------
+        # Layer 3: Generation + Fact Verification
+        # ------------------------------------------------------------------
         prompt_tpl = _RAG_PROMPT_ZH if language == "zh" else _RAG_PROMPT_EN
         prompt = prompt_tpl.format(sources=sources_text, question=question)
 
         answer, model_used, tokens_used = self._call_llm(prompt)
 
-        # --- Layer 3: Verification ---
-        confidence = self._verify_citations(answer, len(results))
+        # Fact verification
+        fact_check = self._verify_facts(answer, sources_text, language)
+
+        # Citation verification (legacy check)
+        citation_confidence = self._verify_citations(answer, len(results))
+
+        # ------------------------------------------------------------------
+        # Layer 4: Usefulness Check
+        # ------------------------------------------------------------------
+        usefulness = self._check_usefulness(question, answer, language)
+
+        # ------------------------------------------------------------------
+        # Combined confidence
+        # ------------------------------------------------------------------
+        confidence = self._compute_confidence(
+            retrieval_decision=decision["confidence"],
+            citation_confidence=citation_confidence,
+            fact_verified=fact_check.get("verified", False),
+            usefulness=usefulness["score"],
+        )
+
+        layers = {
+            "retrieval_decision": decision,
+            "relevance": {"found": True, "result_count": len(results)},
+            "fact_verification": fact_check,
+            "usefulness": usefulness,
+        }
 
         result: dict[str, Any] = {
             "query_id": query_id,
             "answer": answer,
             "confidence": confidence,
+            "layers": layers,
             "model": model_used,
             "tokens_used": tokens_used,
         }
@@ -135,7 +255,180 @@ class RAGEngine:
 
         return result
 
-    # --- Internal helpers ---
+    # ------------------------------------------------------------------
+    # Layer 1: Retrieval Decision
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _retrieval_decision(question: str, language: str = "zh") -> dict[str, Any]:
+        """Decide whether retrieval is needed based on question content.
+
+        Uses lightweight keyword matching — no LLM call.
+        Returns dict with ``should_retrieve`` bool and ``confidence`` float.
+        """
+        if not question or not question.strip():
+            return {"should_retrieve": False, "confidence": 0.0, "reason": "empty_question"}
+
+        q = question.lower().strip()
+        keywords = _ACADEMIC_KEYWORDS_ZH if language == "zh" else _ACADEMIC_KEYWORDS_EN
+
+        # Count matching academic keywords
+        matched = sum(1 for kw in keywords if kw in q)
+        ratio = matched / max(len(q.split()), 1)
+
+        if ratio > 0.15 or matched >= 2:
+            return {"should_retrieve": True, "confidence": min(1.0, ratio * 2), "reason": "academic_keywords_found"}
+
+        # Short/generic questions: still retrieve but flag lower confidence
+        if len(q.split()) <= 3:
+            return {"should_retrieve": True, "confidence": 0.4, "reason": "short_question"}
+
+        # Default: allow retrieval with moderate confidence
+        return {"should_retrieve": True, "confidence": 0.6, "reason": "default_allow"}
+
+    # ------------------------------------------------------------------
+    # Layer 2: Relevance filtering
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _filter_relevant(
+        results: list[dict[str, Any]], threshold: float = 0.85
+    ) -> list[dict[str, Any]]:
+        """Filter out results whose distance exceeds *threshold*.
+
+        ChromaDB distance: 0 = most similar, ~2 = very dissimilar.
+        Default threshold 0.85 is permissive — only drops clearly irrelevant hits.
+        """
+        return [r for r in results if (r.get("distance") or 0.0) < threshold]
+
+    # ------------------------------------------------------------------
+    # Layer 3: Fact Verification
+    # ------------------------------------------------------------------
+
+    def _verify_facts(
+        self, answer: str, sources_text: str, language: str = "zh"
+    ) -> dict[str, Any]:
+        """Use LLM to verify answer claims against sources.
+
+        Returns dict with ``verified`` bool, ``hallucination_count`` int, ``issues`` list.
+        Falls back gracefully if the verification call fails.
+        """
+        if not answer or not sources_text:
+            return {"verified": False, "hallucination_count": 1, "issues": ["Empty answer or sources"]}
+
+        prompt_tpl = _FACT_VERIFY_PROMPT_ZH if language == "zh" else _FACT_VERIFY_PROMPT_EN
+        prompt = prompt_tpl.format(answer=answer, sources=sources_text)
+
+        try:
+            result_text, _model, _tokens = call_llm(
+                self.config, prompt, temperature=0.0, max_tokens=512
+            )
+            # Extract JSON from the response
+            import json
+            json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
+            if json_match:
+                parsed = json.loads(json_match.group())
+                return {
+                    "verified": bool(parsed.get("verified", False)),
+                    "hallucination_count": int(parsed.get("hallucination_count", 0)),
+                    "issues": parsed.get("issues", []),
+                }
+        except Exception:
+            logger.debug("Fact verification LLM call failed", exc_info=True)
+
+        # Fallback: use citation verification as proxy
+        citations = re.findall(r"\[(\d+)\]", answer)
+        return {
+            "verified": len(citations) > 0,
+            "hallucination_count": 0,
+            "issues": [] if citations else ["No citations found in answer"],
+            "note": "fallback_used",
+        }
+
+    # ------------------------------------------------------------------
+    # Layer 4: Usefulness Check
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _check_usefulness(
+        question: str, answer: str, language: str = "zh"
+    ) -> dict[str, Any]:
+        """Check if the answer actually addresses the question.
+
+        Lightweight heuristic-based check — no LLM call.
+        Returns dict with ``score`` (0.0-1.0) and ``issues`` list.
+        """
+        if not answer:
+            return {"score": 0.0, "issues": ["empty_answer"]}
+
+        issues: list[str] = []
+        q = question.lower()
+        a = answer.lower()
+
+        # Check 1: Answer length
+        if len(answer) < 20:
+            issues.append("answer_too_short")
+        elif len(answer) < 50:
+            issues.append("answer_somewhat_short")
+
+        # Check 2: Answer contains "no info" markers
+        no_info_markers = ["未找到", "无法", "不能", "不知道", "没有信息",
+                           "not found", "no information", "cannot", "unable"]
+        if any(m in a for m in no_info_markers):
+            issues.append("answer_claims_no_information")
+
+        # Check 3: Answer shares keywords with question (relevance indicator)
+        q_words = set(q.split())
+        a_words = set(a.split())
+        overlap = len(q_words & a_words)
+        if overlap == 0 and len(q_words) > 3:
+            issues.append("no_keyword_overlap_with_question")
+
+        # Check 4: Answer has citations
+        if not re.search(r"\[\d+\]", answer):
+            issues.append("no_citations_in_answer")
+
+        # Score: start at 1.0, deduct per issue
+        score = 1.0
+        for issue in issues:
+            if issue == "answer_too_short":
+                score -= 0.5
+            elif issue == "answer_somewhat_short":
+                score -= 0.2
+            elif issue == "answer_claims_no_information":
+                score -= 0.3
+            elif issue == "no_keyword_overlap_with_question":
+                score -= 0.2
+            elif issue == "no_citations_in_answer":
+                score -= 0.15
+
+        return {"score": round(max(0.0, score), 2), "issues": issues}
+
+    # ------------------------------------------------------------------
+    # Confidence aggregation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _compute_confidence(
+        retrieval_decision: float,
+        citation_confidence: float,
+        fact_verified: bool,
+        usefulness: float,
+    ) -> float:
+        """Combine per-layer signals into a single confidence score (0.0-1.0)."""
+        # Weighted average
+        weights = {"retrieval": 0.15, "citation": 0.30, "fact": 0.35, "usefulness": 0.20}
+        score = (
+            weights["retrieval"] * retrieval_decision
+            + weights["citation"] * citation_confidence
+            + weights["fact"] * (1.0 if fact_verified else 0.0)
+            + weights["usefulness"] * usefulness
+        )
+        return round(min(1.0, max(0.0, score)), 2)
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
 
     def _call_llm(self, prompt: str) -> tuple[str, str, int]:
         """Delegate to shared LLM utility with RAG-specific defaults."""
@@ -168,4 +461,3 @@ class RAGEngine:
         base = 0.5 if has_enough else 0.3
         confidence = base + (0.5 * citation_ratio)
         return round(min(1.0, confidence), 2)
-

@@ -153,6 +153,7 @@ class ConverterConfig(BaseModel):
 
     enabled: bool = True
     libreoffice_path: Optional[str] = None
+    caj2pdf_path: Optional[str] = None
     output_dir: str = "converted_output"
     fallback_to_stub: bool = True
 
@@ -360,6 +361,8 @@ class VectorStoreConfig(BaseModel):
     path: str = "chroma_db"
     collection: str = "smartlit_literature"
     auto_increment: bool = True
+    batch_size: int = 100
+    max_batch_size: int = 500
 
 
 class SmartLitConfig(BaseModel):

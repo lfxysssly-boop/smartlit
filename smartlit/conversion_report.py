@@ -349,7 +349,7 @@ class ConversionReportManager:
 
         try:
             with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(report.to_dict(), f, indent=2, ensure_ascii=False)
+                json.dump(report.to_dict(), f, indent=2, ensure_ascii=False, default=str)
             logger.info("Conversion report saved: %s", output_path)
         except Exception:
             logger.exception("Failed to save conversion report: %s", output_path)
@@ -363,7 +363,7 @@ class ConversionReportManager:
 
         try:
             with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2, ensure_ascii=False)
+                json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
             logger.info("Conversion summary saved: %s", output_path)
         except Exception:
             logger.exception("Failed to save conversion summary")

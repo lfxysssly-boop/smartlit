@@ -221,9 +221,57 @@ class FormatConverter:
     def _convert_caj_native(
         self, file_path: Path, output_path: Path
     ) -> Path | None:
-        """CAJ → PDF via cnki-tools or similar (placeholder)."""
-        # No reliable open-source CAJ parser exists; this is a known limitation.
-        logger.debug("No native CAJ parser available")
+        """CAJ → PDF via caj2pdf CLI subprocess."""
+        caj2pdf_path = self._find_caj2pdf()
+        if caj2pdf_path is None:
+            logger.debug("caj2pdf not found, skipping native CAJ conversion")
+            return None
+
+        try:
+            cmd = [
+                str(caj2pdf_path),
+                "convert",
+                str(file_path),
+                "-o",
+                str(output_path),
+            ]
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=120,
+                check=False,
+            )
+            if result.returncode == 0 and output_path.exists():
+                logger.info("caj2pdf converted %s → %s", file_path.name, output_path)
+                return output_path
+
+            logger.debug(
+                "caj2pdf failed (rc=%d): %s",
+                result.returncode,
+                result.stderr.decode(errors="replace")[:500],
+            )
+        except FileNotFoundError:
+            logger.debug("caj2pdf binary not found")
+        except subprocess.TimeoutExpired:
+            logger.warning("caj2pdf timed out for %s", file_path)
+        except Exception:
+            logger.debug("caj2pdf conversion error", exc_info=True)
+
+        return None
+
+    def _find_caj2pdf(self) -> Path | None:
+        """Locate the caj2pdf binary."""
+        if self.config.caj2pdf_path:
+            p = Path(self.config.caj2pdf_path)
+            if p.exists():
+                return p
+            logger.warning("Configured caj2pdf path not found: %s", p)
+            return None
+
+        # Try common name
+        found = shutil.which("caj2pdf")
+        if found:
+            return Path(found)
         return None
 
     def _convert_rare_native(
