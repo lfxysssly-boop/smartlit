@@ -73,7 +73,7 @@ def create_app(
         title="SmartLit API",
         description="Academic literature processing API with batch processing, "
                     "real-time progress (WebSocket), and export capabilities.",
-        version="4.0.0",
+        version="0.0.1",
     )
 
     from fastapi.middleware.cors import CORSMiddleware
@@ -233,7 +233,7 @@ def create_app(
 
     @app.get("/health", response_model=HealthResponse)
     def health():
-        return HealthResponse(status="ok", version="4.0.0")
+        return HealthResponse(status="ok", version="0.0.1")
 
     @app.post("/process", response_model=ProcessResponse,
               dependencies=[Depends(_check_auth)])

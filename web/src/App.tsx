@@ -82,7 +82,7 @@ export default function App() {
               <div className="w-8 h-8 bg-[#163328] rounded-full flex items-center justify-center text-white text-base">
                 {"📖"}
               </div>
-              <span className="font-serif text-md font-bold text-[#163328]">SmartLit v4</span>
+              <span className="font-serif text-md font-bold text-[#163328]">SmartLit</span>
             </div>
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}

@@ -1,4 +1,4 @@
-﻿# SmartLit v4.0 — API Reference
+﻿# SmartLit — API Reference
 
 Base URL: `http://127.0.0.1:2659`
 
@@ -17,7 +17,7 @@ Health check with version info.
 
 **Response:**
 ```json
-{ "status": "ok", "version": "4.0.0", "python": "3.11.x", "dependencies": { ... } }
+{ "status": "ok", "version": "0.0.1", "python": "3.11.x", "dependencies": { ... } }
 ```
 
 ### `GET /stats`

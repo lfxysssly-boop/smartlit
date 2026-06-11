@@ -1,4 +1,4 @@
-﻿"""SmartLit v4.0 Phase 4 Integration Tests (P4.4).
+﻿"""SmartLit v0.0.1 Phase 4 Integration Tests (P4.4).
 
 Tests all 8 frontend tabs' API endpoints plus security headers and WebSocket routing.
 Uses pytest fixtures with FastAPI TestClient for isolated, in-process testing.

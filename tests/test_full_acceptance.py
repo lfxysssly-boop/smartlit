@@ -76,16 +76,16 @@ def db_with_records(config):
 # ============================================================
 
 class TestVersionAndHealth:
-    def test_version_is_4_0_0(self):
+    def test_version_is_0_0_1(self):
         from smartlit import __version__
-        assert __version__ == "4.0.0"
+        assert __version__ == "0.0.1"
 
     def test_health_returns_ok(self, client):
         r = client.get("/api/health")
         assert r.status_code == 200
         data = r.json()
         assert data["status"] == "ok"
-        assert data["version"] == "4.0.0"
+        assert data["version"] == "0.0.1"
 
     def test_health_via_direct_route(self, client):
         r = client.get("/health")

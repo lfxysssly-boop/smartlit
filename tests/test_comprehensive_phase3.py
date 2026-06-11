@@ -1,4 +1,4 @@
-﻿"""Comprehensive Phase 3 acceptance test suite for SmartLit v4.0.0.
+﻿"""Comprehensive Phase 3 acceptance test suite for SmartLit v0.0.1.
 
 Covers:
   - Version and health checks
@@ -85,25 +85,25 @@ def db_with_records(config):
 # ============================================================
 
 class TestVersionAndHealth:
-    """Verify version is 4.0.0 and health endpoint works."""
+    """Verify version is 0.0.1 and health endpoint works."""
 
     def test_version_in_init(self):
         from smartlit import __version__
-        assert __version__ == "4.0.0"
+        assert __version__ == "0.0.1"
 
     def test_health_direct(self, client):
         r = client.get("/health")
         assert r.status_code == 200
         data = r.json()
         assert data["status"] == "ok"
-        assert data["version"] == "4.0.0"
+        assert data["version"] == "0.0.1"
 
     def test_health_via_api_prefix(self, client):
         r = client.get("/api/health")
         assert r.status_code == 200
         data = r.json()
         assert data["status"] == "ok"
-        assert data["version"] == "4.0.0"
+        assert data["version"] == "0.0.1"
 
     def test_health_version_matches_init(self, client):
         from smartlit import __version__

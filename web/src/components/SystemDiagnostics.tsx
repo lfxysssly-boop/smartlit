@@ -34,7 +34,7 @@ export default function SystemDiagnostics() {
         if (data.success || res.ok) {
           setHealthStatus("ok");
           const info = data.data ?? data;
-          setHealthVersion(info.version || "v4.0");
+          setHealthVersion(info.version || "0.0.1");
           setHealthUptime(info.uptime || "运行中");
         } else {
           setHealthStatus("error");

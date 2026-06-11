@@ -24,4 +24,5 @@ smartlit.db-wal
 .idea/
 .claude/
 .DS_Store
+docs/superpowers/
 node_modules/

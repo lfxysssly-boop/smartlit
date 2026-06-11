@@ -1,4 +1,4 @@
-﻿# SmartLit v4.0 — Development Guide
+﻿# SmartLit — Development Guide
 
 ## Python Version Requirement
 

@@ -27,6 +27,6 @@
 - Custom export templates
 - EndNote XML export format
 
-## v4.0 (Current) - 2026-06-10
+## v0.0.1 (Initial Release) - 2026-06-11
 
 See [CHANGELOG.md](../CHANGELOG.md) for the complete release notes.

@@ -1,5 +1,5 @@
 ﻿"""SmartLit - Academic literature processing system."""
-__version__ = "4.0.0"
+__version__ = "0.0.1"
 
 import sys as _sys
 if _sys.version_info >= (3, 14):

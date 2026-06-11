@@ -1,7 +1,7 @@
 ﻿# SmartLit default configuration
 
 scan:
-  scan_dir: "~/Documents/文献库"
+  scan_dir: "~/Documents/smartlit_library"
   file_extensions:
     - ".pdf"
     - ".caj"
@@ -54,7 +54,7 @@ mineru:
   preferred_backend_for_office: "markitdown"
 
 obsidian:
-  vault_path: "~/Documents/ObsidianVault"
+  vault_path: "~/Documents/smartlit_vault"
   output_folder: "文献笔记"
   note_template: "default"
   link_style: "wiki"
@@ -114,7 +114,7 @@ image_converter:
 # Phase 2.2: Unified import hub
 import_hub:
   enabled: true
-  import_dir: "~/Documents/\u6587\u732e\u5bfc\u5165"
+  import_dir: "~/Documents/smartlit_imports"
   auto_scan: true
   supported_export_formats:
     - ".ris"

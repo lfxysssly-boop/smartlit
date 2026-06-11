@@ -43,7 +43,7 @@ export default function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
         </div>
         <div>
           <h2 className="font-serif text-xl font-bold text-[#163328] tracking-tight leading-none">
-            SmartLit <span className="text-sm font-sans font-medium text-[#3d6656]">v4.0</span>
+            SmartLit <span className="text-sm font-sans font-medium text-[#3d6656]">v0.0.1</span>
           </h2>
           <p className="font-sans text-[11px] text-[#424844] mt-1 font-semibold uppercase tracking-wider">
             智者学术导师版
