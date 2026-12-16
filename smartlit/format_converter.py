@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import ClassVar
 
@@ -57,10 +58,13 @@ class FormatConverter:
         """Return True if *format* (e.g. '.docx') is a supported conversion source."""
         return format.lower() in self.SUPPORTED_FORMATS
 
-    def convert(self, file_path: Path) -> Path | None:
+    def convert(
+        self, file_path: Path, *, allow_stub: bool = True, output_id: str | None = None
+    ) -> Path | None:
         """Convert *file_path* to PDF and return the output path, or ``None`` on failure.
 
-        Each tier is tried in order.  The method returns as soon as one succeeds.
+        A standalone conversion can generate a manual-conversion notice; callers
+        consuming the output as a paper must pass allow_stub=False.
         """
         file_path = Path(file_path)
         ext = file_path.suffix.lower()
@@ -77,7 +81,9 @@ class FormatConverter:
             logger.info("Format conversion is disabled")
             return None
 
-        output_path = self.output_dir / f"{file_path.stem}.pdf"
+        if output_id is not None and not output_id.isalnum():
+            raise ValueError("Conversion output ID must be alphanumeric")
+        output_path = self.output_dir / f"{output_id or file_path.stem}.pdf"
 
         # Non-native format annotation for .wd/.vip
         if ext in (".wd", ".vip"):
@@ -101,7 +107,7 @@ class FormatConverter:
             return result
 
         # Tier 3 – Stub PDF
-        if self.config.fallback_to_stub:
+        if allow_stub and self.config.fallback_to_stub:
             result = self._tier3_stub(file_path, output_path, ext)
             if result is not None:
                 logger.info("Tier 3 (stub) created for %s → %s", file_path, result)
@@ -245,28 +251,26 @@ class FormatConverter:
             return None
 
         try:
-            cmd = [
-                str(caj2pdf_path),
-                "convert",
-                str(file_path),
-                "-o",
-                str(output_path),
-            ]
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=120,
-                check=False,
-            )
-            if result.returncode == 0 and output_path.exists():
-                logger.info("caj2pdf converted %s → %s", file_path.name, output_path)
-                return output_path
+            # The original CLI uses fixed scratch names in its working directory.
+            # Treat only a newly written output from this invocation as success.
+            with tempfile.TemporaryDirectory(dir=output_path.parent) as work_dir:
+                temporary_output = Path(work_dir).resolve() / "converted.pdf"
+                cmd = [
+                    str(caj2pdf_path.resolve()), "convert", str(file_path.resolve()),
+                    "-o", str(temporary_output),
+                ]
+                result = subprocess.run(
+                    cmd, cwd=work_dir, capture_output=True, timeout=120, check=False,
+                )
+                if result.returncode == 0 and temporary_output.is_file():
+                    temporary_output.replace(output_path)
+                    logger.info("caj2pdf converted %s → %s", file_path.name, output_path)
+                    return output_path
 
-            logger.debug(
-                "caj2pdf failed (rc=%d): %s",
-                result.returncode,
-                result.stderr.decode(errors="replace")[:500],
-            )
+                logger.debug(
+                    "caj2pdf failed (rc=%d): %s",
+                    result.returncode, result.stderr.decode(errors="replace")[:500],
+                )
         except FileNotFoundError:
             logger.debug("caj2pdf binary not found")
         except subprocess.TimeoutExpired:
@@ -312,28 +316,26 @@ class FormatConverter:
             return None
 
         try:
-            cmd = [
-                str(lo_path),
-                "--headless",
-                "--convert-to",
-                "pdf",
-                "--outdir",
-                str(self.output_dir),
-                str(file_path),
-            ]
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=120,
-                check=False,
-            )
-            if result.returncode == 0 and output_path.exists():
-                return output_path
-            logger.debug(
-                "LibreOffice conversion failed (rc=%d): %s",
-                result.returncode,
-                result.stderr.decode(errors="replace"),
-            )
+            with tempfile.TemporaryDirectory(dir=output_path.parent) as work_dir:
+                work_path = Path(work_dir).resolve()
+                cmd = [
+                    str(lo_path),
+                    f"-env:UserInstallation={(work_path / 'profile').as_uri()}",
+                    "--headless", "--convert-to", "pdf",
+                    "--outdir", str(work_path), str(file_path.resolve()),
+                ]
+                result = subprocess.run(
+                    cmd, capture_output=True, timeout=120, check=False,
+                )
+                # LibreOffice always names the PDF after the input.
+                produced = work_path / f"{file_path.stem}.pdf"
+                if result.returncode == 0 and produced.is_file():
+                    produced.replace(output_path)
+                    return output_path
+                logger.debug(
+                    "LibreOffice conversion failed (rc=%d): %s",
+                    result.returncode, result.stderr.decode(errors="replace")[:500],
+                )
         except FileNotFoundError:
             logger.debug("LibreOffice binary not found at %s", lo_path)
         except subprocess.TimeoutExpired:

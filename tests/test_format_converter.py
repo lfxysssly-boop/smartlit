@@ -478,3 +478,20 @@ class TestConfigIntegration:
         assert cfg.converter.enabled is False
         assert cfg.converter.output_dir == "my_output"
         assert cfg.converter.fallback_to_stub is False
+
+
+@pytest.mark.parametrize("kind", ["caj", "docx"])
+def test_converter_exit_zero_does_not_reuse_a_previous_pdf(converter, tmp_path, monkeypatch, kind):
+    """An old artifact does not prove this conversion wrote a new document."""
+    source = tmp_path / f"paper.{kind}"
+    source.write_bytes(b"fixture")
+    output = converter.output_dir / "paper.pdf"
+    output.write_bytes(b"previous PDF")
+    binary = tmp_path / "converter"
+    binary.touch()
+    monkeypatch.setattr(converter, "_find_caj2pdf", lambda: binary)
+    monkeypatch.setattr(converter, "_find_libreoffice", lambda: binary)
+    monkeypatch.setattr("smartlit.format_converter.subprocess.run", lambda *a, **k: MagicMock(returncode=0, stderr=b""))
+    runner = converter._convert_caj_native if kind == "caj" else converter._tier2_libreoffice
+    assert runner(source, output) is None
+    assert output.read_bytes() == b"previous PDF"

@@ -13,9 +13,9 @@ import uuid
 from typing import Any
 
 from smartlit.config import SmartLitConfig
-from smartlit.vector_store import VectorStore
-from smartlit.utils.logger import setup_logger
 from smartlit.llm_utils import call_llm
+from smartlit.utils.logger import setup_logger
+from smartlit.vector_store import VectorStore
 
 logger = setup_logger("smartlit.rag_engine")
 
@@ -123,6 +123,7 @@ class RAGEngine:
         top_k: int = 5,
         include_sources: bool = True,
         language: str = "zh",
+        generate: bool = True,
     ) -> dict[str, Any]:
         """Execute a RAG query with four-layer Self-RAG anti-hallucination.
 
@@ -130,6 +131,7 @@ class RAGEngine:
             query_id, answer, confidence, layers, sources, model, tokens_used
         """
         query_id = str(uuid.uuid4())[:8]
+        retrieval_mode = getattr(self.vector_store, "retrieval_mode", "unknown")
 
         # ------------------------------------------------------------------
         # Layer 1: Retrieval Decision
@@ -142,6 +144,8 @@ class RAGEngine:
                       "Please ask questions related to indexed literature.")
             return {
                 "query_id": query_id,
+                "mode": "no_results",
+                "retrieval_mode": retrieval_mode,
                 "answer": msg_zh if language == "zh" else msg_en,
                 "confidence": 0.0,
                 "layers": {"retrieval_decision": decision},
@@ -153,11 +157,13 @@ class RAGEngine:
         # ------------------------------------------------------------------
         # Layer 2: Retrieval + Relevance verification
         # ------------------------------------------------------------------
-        results = self.vector_store.query(query_text=question, top_k=top_k)
+        results = self.vector_store.query(query_text=question, top_k=top_k, scope=scope)
 
         if not results:
             return {
                 "query_id": query_id,
+                "mode": "no_results",
+                "retrieval_mode": retrieval_mode,
                 "answer": "未在知识库中找到与问题相关的文献内容。请先处理并索引相关文献。",
                 "confidence": 0.0,
                 "layers": {"retrieval_decision": decision, "relevance": {"found": False}},
@@ -167,10 +173,14 @@ class RAGEngine:
             }
 
         # Relevance filtering — drop results with very high distance
-        results = self._filter_relevant(results, threshold=0.85)
+        results = self._filter_relevant(
+            results, threshold=0.65 if retrieval_mode == "semantic" else 0.85
+        )
         if not results:
             return {
                 "query_id": query_id,
+                "mode": "no_results",
+                "retrieval_mode": retrieval_mode,
                 "answer": "检索到的文献内容与问题相关性不足，请尝试更精确的提问。",
                 "confidence": 0.0,
                 "layers": {"retrieval_decision": decision, "relevance": {"found": False, "filtered": True}},
@@ -185,17 +195,21 @@ class RAGEngine:
         for i, r in enumerate(results, 1):
             doc = r.get("document", "")
             meta = r.get("metadata", {})
-            title = meta.get("title", f"Source {i}")
+            title = meta.get("title") or f"Source {i}"
             distance = r.get("distance", 0.0) or 0.0
             relevance = max(0.0, min(1.0, 1.0 - distance))
             pages = meta.get("pages", 0)
 
-            page_ref = f" ({pages} pages)" if pages else ""
+            page = meta.get("page")
+            page_ref = f" (p. {page})" if page else ""
             sources_text_parts.append(f"[{i}] {title}{page_ref}\n{doc}")
             source_items.append({
                 "index": i,
                 "title": title,
-                "excerpt": doc[:300],
+                "excerpt": doc[:500],
+                "page": page,
+                "file_id": meta.get("file_id", r.get("id", "")),
+                "kind": meta.get("kind", "metadata"),
                 "relevance": round(relevance, 3),
                 "pages": pages,
                 "id": r.get("id", ""),
@@ -209,13 +223,34 @@ class RAGEngine:
         prompt_tpl = _RAG_PROMPT_ZH if language == "zh" else _RAG_PROMPT_EN
         prompt = prompt_tpl.format(sources=sources_text, question=question)
 
-        answer, model_used, tokens_used = self._call_llm(prompt)
+        answer, model_used, tokens_used = self._call_llm(prompt) if generate else ("", "none", 0)
+        if not answer or model_used == "none":
+            result = {
+                "query_id": query_id,
+                "mode": "retrieval_only",
+                "retrieval_mode": retrieval_mode,
+                "answer": ("仅展示检索到的文献片段，未生成或核验回答。" if language == "zh"
+                           else "Retrieved excerpts only. No answer was generated or verified."),
+                "confidence": 0.0,
+                "layers": {
+                    "retrieval_decision": decision,
+                    "relevance": {"found": True, "result_count": len(results)},
+                    "fact_verification": {"verified": False, "note": "not_run"},
+                },
+                "model": "none",
+                "tokens_used": 0,
+            }
+            if include_sources:
+                result["sources"] = source_items
+            return result
 
         # Fact verification
         fact_check = self._verify_facts(answer, sources_text, language)
 
         # Citation verification (legacy check)
         citation_confidence = self._verify_citations(answer, len(results))
+        if citation_confidence < 1.0:
+            fact_check["verified"] = False
 
         # ------------------------------------------------------------------
         # Layer 4: Usefulness Check
@@ -241,6 +276,8 @@ class RAGEngine:
 
         result: dict[str, Any] = {
             "query_id": query_id,
+            "mode": "generated",
+            "retrieval_mode": retrieval_mode,
             "answer": answer,
             "confidence": confidence,
             "layers": layers,
@@ -326,20 +363,24 @@ class RAGEngine:
             if json_match:
                 parsed = json.loads(json_match.group())
                 return {
-                    "verified": bool(parsed.get("verified", False)),
+                    "verified": (
+                        parsed.get("verified") is True
+                        and parsed.get("hallucination_count") == 0
+                        and not parsed.get("issues")
+                        and _model != "none"
+                    ),
                     "hallucination_count": int(parsed.get("hallucination_count", 0)),
                     "issues": parsed.get("issues", []),
                 }
         except Exception:
             logger.debug("Fact verification LLM call failed", exc_info=True)
 
-        # Fallback: use citation verification as proxy
-        citations = re.findall(r"\[(\d+)\]", answer)
+        # Citation syntax alone cannot verify a factual claim.
         return {
-            "verified": len(citations) > 0,
-            "hallucination_count": 0,
-            "issues": [] if citations else ["No citations found in answer"],
-            "note": "fallback_used",
+            "verified": False,
+            "hallucination_count": None,
+            "issues": ["Fact verification unavailable"],
+            "note": "verification_unavailable",
         }
 
     # ------------------------------------------------------------------

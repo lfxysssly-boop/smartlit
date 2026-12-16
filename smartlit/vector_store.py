@@ -4,7 +4,7 @@ Provides a thin wrapper around ChromaDB persistent storage so the rest of the
 system can manage semantic indexing without depending on Chroma-specific APIs.
 
 Design goals
-- Default to Chroma's built-in embedding function (all-MiniLM-L6-v2)
+- Use cached all-MiniLM-L6-v2, otherwise label the offline lexical index
 - Keep operations local-only and file-based by default
 - Provide safe fallbacks when Chroma is not available
 - Thread-safe lazy initialization for concurrent access
@@ -15,14 +15,15 @@ Design goals
 from __future__ import annotations
 
 import atexit
-import gc
-import shutil
 import threading
 import time
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
+from smartlit.retrieval import fragments, lexical_vector, terms
 from smartlit.utils.logger import setup_logger
 
 logger = setup_logger("smartlit.vector_store")
@@ -52,6 +53,7 @@ class IndexStatus:
     import_error: str | None = None
     avg_query_ms: float = 0.0
     total_documents: int = 0
+    retrieval_mode: str = 'unavailable'
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +65,7 @@ class IndexStatus:
             "import_error": self.import_error,
             "avg_query_ms": self.avg_query_ms,
             "total_documents": self.total_documents,
+            "retrieval_mode": self.retrieval_mode,
         }
 
 
@@ -93,25 +96,25 @@ class _PerfStats:
             self.peak_documents = doc_count
 
 
-class _FallbackEmbeddingFunction:
-    """Deterministic local fallback embedding for environments without model access."""
-
-    def __call__(self, input):  # type: ignore[override]
-        results = []
-        for text in input or []:
-            vector = [0.0] * 64
-            for idx, char in enumerate(str(text)):
-                vector[idx % 64] += (ord(char) % 97) / 97.0
-            results.append(vector)
-        return results
-
-
-def _resolve_embedding_function():
+def _model_cached() -> bool:
+    """Do not trigger a network download on first query, write, or status."""
     try:
-        from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
-        return DefaultEmbeddingFunction()
-    except Exception:
-        return _FallbackEmbeddingFunction()
+        from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+        folder = Path(ONNXMiniLM_L6_V2.DOWNLOAD_PATH) / ONNXMiniLM_L6_V2.EXTRACTED_FOLDER_NAME
+        return all((folder / name).is_file() for name in (
+            "config.json", "model.onnx", "special_tokens_map.json",
+            "tokenizer_config.json", "tokenizer.json", "vocab.txt",
+        ))
+    except (ImportError, AttributeError, OSError):
+        return False
+
+
+@lru_cache(maxsize=1)
+def _local_model():
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+    return ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
 
 
 class VectorStore:
@@ -127,12 +130,13 @@ class VectorStore:
         collection_name: str = "smartlit_literature",
         batch_size: int = 100,
     ) -> None:
-        self._store_path = Path(store_path)
+        self._store_path = Path(store_path).expanduser().resolve()
         self._collection_name = collection_name
         self._client: Any | None = None
         self._collection: Any | None = None
         self._lock = threading.Lock()
         self._closed = False
+        self._mode = "unavailable"
         self._batch_size = max(1, min(batch_size, 500))
         self._perf = _PerfStats()
         atexit.register(self.close)
@@ -169,15 +173,33 @@ class VectorStore:
                 return
             if self._closed:
                 raise RuntimeError("VectorStore has been closed")
-            self._collection = self._client.get_or_create_collection(
+            mode = "semantic" if _model_cached() else "lexical"
+            collection = self._client.get_or_create_collection(
                 name=self._collection_name,
-                embedding_function=_resolve_embedding_function(),
+                metadata={"smartlit_mode": mode},
+                embedding_function=None,
             )
+            # Never silently mix incompatible vectors. Unlabelled legacy
+            # collections used Chroma's all-MiniLM-L6-v2 default.
+            self._mode = (collection.metadata or {}).get("smartlit_mode", "semantic")
+            self._collection = collection
             logger.debug(
                 "ChromaDB collection ready: %s (count=%s)",
                 self._collection_name,
                 self._collection.count(),
             )
+
+    @property
+    def retrieval_mode(self) -> str:
+        self._ensure_collection()
+        return self._mode
+
+    def _embed(self, documents: list[str]):
+        if self._mode == "lexical":
+            return [lexical_vector(doc) for doc in documents]
+        if self._mode != "semantic" or not _model_cached():
+            raise RuntimeError("Semantic index requires the cached Chroma all-MiniLM-L6-v2 model")
+        return _local_model()(documents)
 
     def close(self) -> None:
         """Graceful shutdown: flush any pending operations."""
@@ -218,6 +240,7 @@ class VectorStore:
             import_error=_CHROMA_IMPORT_ERROR,
             avg_query_ms=self._perf.avg_query_ms,
             total_documents=self._perf.peak_documents,
+            retrieval_mode=self._mode,
         )
 
     def add_documents(
@@ -256,6 +279,7 @@ class VectorStore:
                 payload["metadatas"] = batch_meta
 
             self._ensure_collection()
+            payload["embeddings"] = self._embed(safe_documents)
             self._collection.upsert(**payload)  # type: ignore[union-attr]
             total += len(batch_ids)
 
@@ -264,16 +288,24 @@ class VectorStore:
         logger.debug("VectorStore upserted %d documents in %.0fms", len(ids), elapsed_ms)
         return len(ids)
 
-    def query(self, query_text: str, top_k: int = 5) -> list[dict[str, Any]]:
+    def query(self, query_text: str, top_k: int = 5, scope: str = "all") -> list[dict[str, Any]]:
         if not query_text:
             return []
 
         start = time.monotonic()
         self._ensure_collection()
 
-        result = self._collection.query(  # type: ignore[union-attr]
-            query_texts=[query_text],
-            n_results=max(1, top_k),
+        if not self._collection.count():
+            return []
+        top_k = max(1, top_k)
+        lexical = self._mode == "lexical"
+        query_terms = terms(query_text) if lexical else set()
+        if lexical and not query_terms:
+            return []
+        result = self._collection.query(
+            query_embeddings=self._embed([query_text]),
+            n_results=max(32, 4 * top_k) if lexical else top_k,
+            where={"category": scope} if scope != "all" else None,
         )
 
         ids = (result.get("ids") or [[]])[0]
@@ -283,18 +315,28 @@ class VectorStore:
 
         items: list[dict[str, Any]] = []
         for idx, doc_id in enumerate(ids):
-            items.append(
-                {
-                    "id": doc_id,
-                    "document": documents[idx] if idx < len(documents) else "",
-                    "metadata": metadatas[idx] if idx < len(metadatas) else {},
-                    "distance": distances[idx] if idx < len(distances) else None,
-                }
-            )
+            doc = (documents[idx] if idx < len(documents) else "") or ""
+            distance = distances[idx] if idx < len(distances) else None
+            if not lexical and distance is not None:
+                # Chroma defaults to squared L2; MiniLM output is unit-normalized.
+                distance = distance / 2
+            if lexical:
+                # Reject hash collisions and re-rank by true query-term coverage.
+                overlap = query_terms & terms(doc)
+                if not overlap:
+                    continue
+                distance = 1 - len(overlap) / len(query_terms)
+            items.append({
+                "id": doc_id, "document": doc,
+                "metadata": (metadatas[idx] if idx < len(metadatas) else {}) or {},
+                "distance": distance,
+            })
+        if lexical:
+            items.sort(key=lambda item: item["distance"])
 
         elapsed_ms = (time.monotonic() - start) * 1000
         self._perf.record_query(elapsed_ms)
-        return items
+        return items[:top_k]
 
     def delete(self, ids: Iterable[str]) -> int:
         ids_list = [i for i in ids if i]
@@ -306,75 +348,63 @@ class VectorStore:
         logger.debug("VectorStore deleted %d ids", len(ids_list))
         return len(ids_list)
 
+    def index_record(self, record: Any) -> int:
+        """The incremental and rebuild paths use the same fragment IDs."""
+        return self.rebuild_from_records([record])
+
     def rebuild_from_records(
         self,
         records: Iterable[Any],
         text_builder: Any | None = None,
+        *,
+        replace_all: bool = False,
     ) -> int:
-        """Rebuild the vector store from literature records.
-
-        ``text_builder`` is an optional callable accepting a record and
-        returning ``(id, document, metadata)``. When omitted the function uses
-        a conservative default based on common ``LiteratureRecord`` fields.
-        """
-
-        prepared: list[tuple[str, str, dict[str, Any]]] = []
+        """Replace affected fragments, or explicitly rebuild this whole collection."""
+        prepared = []
+        file_ids = set()
         for record in records:
             if text_builder is not None:
-                file_id, document, metadata = text_builder(record)
+                row = text_builder(record)
+                if row[0]:
+                    prepared.append(row)
             else:
-                file_id = getattr(record, "file_id", None) or ""
-                title = getattr(record, "title", None) or ""
-                authors = getattr(record, "authors", None) or []
-                year = getattr(record, "year", None) or ""
-                doi = getattr(record, "doi", None) or ""
-                category = getattr(record, "category", None) or ""
-                tags = getattr(record, "research_tags", None) or []
-
-                document = " ".join(
-                    [
-                        str(title),
-                        ", ".join(str(a) for a in authors),
-                        str(year),
-                        str(doi),
-                        str(category),
-                        ", ".join(str(t) for t in tags),
-                    ]
-                ).strip()
-
-                metadata = {
-                    "title": title,
-                    "year": year,
-                    "doi": doi,
-                    "category": category,
-                    "source": "rebuild",
-                }
-
-            if not file_id:
-                continue
-
-            prepared.append((str(file_id), document or "", metadata))
-
-        if not prepared:
+                for row in fragments(record):
+                    prepared.append(row)
+                    file_ids.add(row[2]["file_id"])
+        if not prepared and not replace_all:
             return 0
 
-        return self.add_documents(
-            ids=[item[0] for item in prepared],
-            documents=[item[1] for item in prepared],
-            metadatas=[item[2] for item in prepared],
+        old_ids: set[str] = set()
+        if replace_all:
+            self._ensure_collection()
+            old_ids.update(self._collection.get(include=[])["ids"])
+        elif file_ids:
+            self._ensure_collection()
+            if self._collection.count():
+                # Pre-fragment SmartLit used file_id itself as the row ID.
+                old_ids.update(self._collection.get(ids=list(file_ids), include=[])["ids"])
+                old_ids.update(self._collection.get(
+                    where={"file_id": {"$in": list(file_ids)}}, include=[],
+                )["ids"])
+        ids = [row[0] for row in prepared]
+        count = self.add_documents(
+            ids=ids,
+            documents=[row[1] for row in prepared],
+            metadatas=[row[2] for row in prepared],
         )
+        stale = sorted(old_ids.difference(ids))
+        for start in range(0, len(stale), self._batch_size):
+            self.delete(stale[start:start + self._batch_size])
+        return count
 
     def reset(self) -> bool:
-        """Remove local vector store data when safe."""
+        """Only reset this collection; never remove a shared store directory."""
         try:
-            self.close()
-            if self._store_path.exists():
-                shutil.rmtree(self._store_path)
-                logger.info("VectorStore reset removed %s", self._store_path)
-            self._client = None
-            self._collection = None
-            self._closed = False
-            self._perf = _PerfStats()
+            self._ensure_collection()
+            with self._lock:
+                self._client.delete_collection(name=self._collection_name)
+                self._collection = None
+                self._perf = _PerfStats()
             return True
         except Exception:
             logger.warning("VectorStore reset failed", exc_info=True)

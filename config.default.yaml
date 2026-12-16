@@ -23,7 +23,7 @@ ai:
   default_granularity: "minimal"
   max_retries: 3
   timeout_seconds: 120
-  max_concurrent: 5
+  max_concurrent: 1
   temperature: 0.1
   cache_enabled: true
 

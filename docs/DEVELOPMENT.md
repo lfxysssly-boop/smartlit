@@ -92,3 +92,26 @@ Its results are distinct from the CI subset.
 ├── parsed_output/             # Parsed results
 └── pyproject.toml             # Dependencies and packaging
 ```
+
+## Functional acceptance
+
+`tests/test_product_workflow.py` generates its own text PDFs. It uses the
+normal HTTP contracts, parser, database, note writer, index and export, and
+substitutes only the structured language-model response. It checks that
+reprocessing does not take sibling files, that identical basenames in different
+directories do not overwrite evidence, and that the original page numbers are
+preserved even when PDF cleaning removes blank pages.
+
+The optional canonical CAJ case generates its own CAJ container in a temporary
+directory. Point `SMARTLIT_TEST_CAJ2PDF` at a reviewed local executable of
+the original `caj2pdf` CLI (`caj2pdf convert input -o output`); use an absolute
+path. The test verifies the distinct text on both converted pages and the
+generated note. It is skipped on machines without that explicit setup.
+It does not establish compatibility with historical, scanned or protected variants.
+
+For Linux, in a fresh virtual environment with `.[dev]` installed:
+
+```bash
+python -m pytest -q --disable-socket --allow-unix-socket --timeout=30 \
+  tests/test_product_workflow.py tests/test_retrieval_evidence.py
+```

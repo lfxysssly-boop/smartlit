@@ -4,6 +4,7 @@ Adds WebSocket progress, batch processing, export endpoints, and rate limiting.
 """
 import asyncio
 import json
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -27,7 +28,7 @@ try:
     from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
     from fastapi.staticfiles import StaticFiles
     from fastapi.routing import APIRoute
-    from pydantic import BaseModel
+    from pydantic import BaseModel, Field
     _DEPS_AVAILABLE = True
 except ImportError:
     _DEPS_AVAILABLE = False
@@ -87,6 +88,7 @@ def create_app(
     )
 
     _pipeline = pipeline
+    _pipeline_lock = threading.Lock()
     watcher_holder: dict[str, Any] = {"watcher": None}
     limiter = RateLimiter(max_requests=rate_limit, window_seconds=rate_window)
     security = HTTPBearer(auto_error=False)
@@ -101,7 +103,9 @@ def create_app(
     def _get_pipeline() -> Pipeline:
         nonlocal _pipeline
         if _pipeline is None:
-            _pipeline = Pipeline(config=config)
+            with _pipeline_lock:
+                if _pipeline is None:
+                    _pipeline = Pipeline(config=config)
         return _pipeline
 
     def _check_auth(
@@ -193,6 +197,9 @@ def create_app(
         file_path: str
         resume: bool = False
 
+    class ImportScanRequest(BaseModel):
+        scan_dir: str | None = None
+
     class ProcessResponse(BaseModel):
         status: str
         stats: dict[str, Any]
@@ -219,6 +226,7 @@ def create_app(
         year: int | None = None
         status: str
         error_message: str | None = None
+        category: str | None = None
 
     class RecordsResponse(BaseModel):
         records: list[RecordItem]
@@ -236,49 +244,41 @@ def create_app(
     def health():
         return HealthResponse(status="ok", version="0.0.1")
 
+    def _resolve_document_path(raw: str) -> Path:
+        file_path = Path(raw).expanduser()
+        if ".." in file_path.parts:
+            raise HTTPException(status_code=403, detail="Path outside requested scope")
+        file_path = file_path.resolve()
+        if not file_path.is_file():
+            raise HTTPException(status_code=404, detail="Document file not found")
+        if file_path.suffix.lower() not in config.scan.file_extensions:
+            raise HTTPException(status_code=415, detail="Unsupported document format")
+        return file_path
+
     @app.post("/process", response_model=ProcessResponse,
               dependencies=[Depends(_check_auth)])
     def process_file(req: ProcessRequest):
-        file_path = Path(req.file_path)
-        if ".." in file_path.parts:
-            raise HTTPException(status_code=403, detail="Path traversal detected")
-        file_path = file_path.resolve()
-        if not file_path.exists():
-            raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
-        pipe = _get_pipeline()
-        original_scan_dir = pipe.scan_dir
-        pipe.scan_dir = str(file_path.parent)
-        try:
-            stats = pipe.run(resume=req.resume)
-        finally:
-            pipe.scan_dir = original_scan_dir
+        file_path = _resolve_document_path(req.file_path)
+        stats = _get_pipeline().run(resume=req.resume, paths=[file_path])
         _invalidate_stats_cache()
-        return ProcessResponse(status="submitted", stats=stats)
+        return ProcessResponse(status="failed" if stats["failed"] else "submitted", stats=stats)
 
     @app.post("/process/batch", response_model=BatchProcessResponse,
               dependencies=[Depends(_check_auth)])
     def process_batch(req: BatchProcessRequest):
-        """Submit multiple files for batch processing."""
-        pipe = _get_pipeline()
+        """Process only the listed files, with individual outcomes."""
+        statuses = {403: "access_denied", 404: "not_found", 415: "unsupported"}
         results = []
-        for fp in req.file_paths:
-            file_path = Path(fp)
-            if ".." in file_path.parts:
-                results.append({"file_path": fp, "status": "access_denied"})
-                continue
-            file_path = file_path.resolve()
-            if not file_path.exists():
-                results.append({"file_path": fp, "status": "not_found"})
-                continue
-            original_scan_dir = pipe.scan_dir
-            pipe.scan_dir = str(file_path.parent)
+        for raw in req.file_paths:
             try:
-                stats = pipe.run(resume=req.resume)
-                results.append({"file_path": fp, "status": "submitted", "stats": stats})
-            except Exception as e:
-                results.append({"file_path": fp, "status": "error", "error": str(e)})
-            finally:
-                pipe.scan_dir = original_scan_dir
+                file_path = _resolve_document_path(raw)
+            except HTTPException as exc:
+                results.append({"file_path": raw, "status": statuses[exc.status_code]})
+                continue
+            stats = _get_pipeline().run(resume=req.resume, paths=[file_path])
+            status = "failed" if stats["failed"] else "submitted"
+            results.append({"file_path": raw, "status": status, "stats": stats})
+        _invalidate_stats_cache()
         return BatchProcessResponse(
             status="completed",
             submitted=len(req.file_paths),
@@ -306,6 +306,9 @@ def create_app(
         page: int = Query(1, ge=1),
         page_size: int = Query(20, ge=1, le=100),
         status: str | None = Query(None),
+        search: str | None = Query(None, max_length=256),
+        category: str | None = Query(None, max_length=128),
+        year: int | None = Query(None),
     ):
         pipe = _get_pipeline()
         if status:
@@ -316,6 +319,15 @@ def create_app(
             all_records = pipe.db.get_records_by_status(st)
         else:
             all_records = pipe.db.get_all_records()
+        if search and (keyword := search.strip().casefold()):
+            all_records = [
+                r for r in all_records
+                if keyword in " ".join([r.title or "", *r.authors, r.doi or ""]).casefold()
+            ]
+        if category and (category_key := category.strip().casefold()):
+            all_records = [r for r in all_records if (r.category or "").casefold() == category_key]
+        if year is not None:
+            all_records = [r for r in all_records if r.year == year]
         total = len(all_records)
         start = (page - 1) * page_size
         end = start + page_size
@@ -324,6 +336,7 @@ def create_app(
             RecordItem(
                 file_id=r.file_id, title=r.title, authors=r.authors,
                 year=r.year, status=r.status.value, error_message=r.error_message,
+                category=r.category,
             )
             for r in page_records
         ]
@@ -552,10 +565,20 @@ def create_app(
     @app.get("/pipeline/status")
     def pipeline_status():
         pipe = _get_pipeline()
-        if hasattr(pipe, "controller") and pipe.controller is not None:
-            status = pipe.get_status()
-            return {"success": True, "data": status}
-        return {"success": True, "data": {"state": "idle", "current_file": None, "progress": {"total": 0, "completed": 0, "failed": 0, "pending": 0, "current_stage": "idle"}}}
+        progress = dict(pipe.progress)
+        pending = max(0, progress["total"] - progress["completed"] - progress["failed"])
+        state = "idle"
+        if pipe.is_running:
+            state = pipe.controller.state.value if pipe.controller else "running"
+        return {"success": True, "data": {
+            "state": state,
+            "current_file": progress.get("current_file") if pipe.is_running else None,
+            "progress": {
+                "total": progress["total"], "completed": progress["completed"],
+                "failed": progress["failed"], "pending": pending,
+                "current_stage": progress.get("current_stage") or "idle",
+            },
+        }}
 
     # --- Classification ---
 
@@ -599,10 +622,13 @@ def create_app(
     # --- Import ---
 
     @app.post("/import/scan", dependencies=[Depends(_check_auth)])
-    def import_scan():
-        """Trigger import scan."""
-        pipe = _get_pipeline()
-        result = pipe.scan()
+    def import_scan(body: ImportScanRequest | None = None):
+        """Scan and process supported documents in the given local directory."""
+        selected = (body.scan_dir or "").strip() if body else ""
+        target = Path(selected or config.scan.scan_dir).expanduser()
+        if not target.is_dir():
+            raise HTTPException(status_code=404, detail="Scan directory not found")
+        result = _get_pipeline().run(scan_dir=target.resolve())
         _invalidate_stats_cache()
         return {"success": True, "data": result}
 
@@ -731,9 +757,10 @@ def create_app(
 
     class RagQueryRequest(BaseModel):
         question: str
-        scope: str = "all"
-        top_k: int = 5
+        scope: str = Field(default="all", min_length=1, max_length=200)
+        top_k: int = Field(default=5, ge=1, le=20)
         include_sources: bool = True
+        generate: bool = Field(default=False, strict=True)
 
     @app.post("/rag/query", dependencies=[Depends(_check_auth)])
     def rag_query_post(body: RagQueryRequest):
@@ -744,8 +771,17 @@ def create_app(
             raise HTTPException(status_code=400, detail="Question is required")
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
         engine = RAGEngine(vector_store=store, config=config)
-        result = engine.query(question=question, scope=body.scope, top_k=body.top_k, include_sources=body.include_sources)
-        return {"success": True, "data": result}
+        try:
+            result = engine.query(
+                question=question,
+                scope=body.scope,
+                top_k=body.top_k,
+                include_sources=body.include_sources,
+                generate=body.generate,
+            )
+            return {"success": True, "data": result}
+        finally:
+            store.close()
 
     @app.get("/rag/query")
     def rag_query_get():
@@ -764,17 +800,25 @@ def create_app(
         """Rebuild vector store index."""
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
         db = Database(config.database.path)
-        records = [r for r in db.get_all_records() if r.status.value == "completed"]
-        count = store.rebuild_from_records(records)
-        db.close()
-        return {"success": True, "data": {"rebuilt": count}}
+        try:
+            records = [r for r in db.get_all_records() if r.status.value == "completed"]
+            count = store.rebuild_from_records(records, replace_all=True)
+            return {"success": True, "data": {
+                "rebuilt": count, "records": len(records), "retrieval_mode": store.retrieval_mode,
+            }}
+        finally:
+            db.close()
+            store.close()
 
     @app.get("/index/status")
     def index_status():
         """Get vector store index status."""
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
-        status = store.status(enabled=config.vector_store.enabled)
-        return {"success": True, "data": status.to_dict()}
+        try:
+            status = store.status(enabled=config.vector_store.enabled)
+            return {"success": True, "data": status.to_dict()}
+        finally:
+            store.close()
 
     # --- Auth ---
 
@@ -796,8 +840,12 @@ def create_app(
     def report(file_id: str):
         """Get conversion report for a file."""
         report_dir = Path(config.report.output_dir)
-        report_path = report_dir / f"{file_id}.json"
-        if not report_path.exists():
+        if not file_id.isalnum():
+            raise HTTPException(status_code=404, detail="Report not found")
+        report_path = report_dir / f"{file_id}_report.json"
+        if not report_path.is_file():
+            report_path = report_dir / f"{file_id}.json"
+        if not report_path.is_file():
             raise HTTPException(status_code=404, detail="Report not found")
         data = json.loads(report_path.read_text(encoding="utf-8"))
         return {"success": True, "data": data}

@@ -45,6 +45,7 @@ jobs:
           tests/test_markdown_converter_phase3.py tests/test_mineru_enhanced.py
           tests/test_backend_limits.py tests/test_pdf_processor.py
           tests/test_caj_parser.py tests/test_package_resources.py tests/test_prompt_manager.py
+          tests/test_product_workflow.py tests/test_retrieval_evidence.py
 
   frontend:
     runs-on: ubuntu-latest

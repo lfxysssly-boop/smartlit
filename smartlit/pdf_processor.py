@@ -42,6 +42,8 @@ class ParseResult:
     images: list[dict[str, Any]] = field(default_factory=list)
     tables: list[dict[str, Any]] = field(default_factory=list)
     raw_path: Path | None = None
+    source_pdf: Path | None = None
+    page_texts: list[dict[str, Any]] = field(default_factory=list)
 
 
 class PDFProcessor:
@@ -109,38 +111,53 @@ class PDFProcessor:
             max_file_size_mb=max_file_size_mb,
         )
 
-    def process(self, pdf_path: Path) -> ParseResult | None:
-        """Parse a PDF file and return a ParseResult, or None on failure.
-
-        Phase 3: Includes pre-checks for file size and page count.
-        """
+    def process(
+        self,
+        pdf_path: Path,
+        *,
+        source_pdf: Path | None = None,
+        output_id: str | None = None,
+    ) -> ParseResult | None:
+        """Parse a PDF, keeping evidence from its original physical pages."""
+        pdf_path = Path(pdf_path)
+        if output_id is not None and not output_id.isalnum():
+            raise ValueError("Parsing output ID must be alphanumeric")
         try:
             # Phase 3: Pre-checks
             if not self._precheck(pdf_path):
                 return None
 
             logger.info("Parsing: %s (backend=%s)", pdf_path.name, self.backend)
-            result = self._converter.convert(pdf_path)
+            result = self._converter.convert(pdf_path, output_id=output_id)
             if result is None:
                 return None
 
+            source = Path(source_pdf or pdf_path).resolve()
+            page_count, page_texts = self._read_source_pages(source)
+            metadata = dict(result.metadata)
+            if page_count:
+                metadata["pages"] = page_count
             parse_result = ParseResult(
                 content=result.markdown,
-                metadata=result.metadata,
+                metadata=metadata,
                 images=result.images,
                 tables=result.tables,
                 raw_path=result.output_path,
+                source_pdf=source if page_count else None,
+                page_texts=page_texts,
             )
 
-            # Also persist as JSON for backward compatibility
-            output_file = self.output_dir / f"{pdf_path.stem}.json"
+            # Use the record ID for pipeline outputs to avoid basename collisions.
+            output_file = self.output_dir / f"{output_id or pdf_path.stem}.json"
             with open(output_file, "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "content": result.markdown,
-                        "metadata": result.metadata,
+                        "metadata": parse_result.metadata,
                         "images": result.images,
                         "tables": result.tables,
+                        "source_pdf": str(parse_result.source_pdf) if parse_result.source_pdf else None,
+                        "page_texts": parse_result.page_texts,
                     },
                     f,
                     ensure_ascii=False,
@@ -153,6 +170,27 @@ class PDFProcessor:
         except Exception:
             logger.exception("Failed to process PDF: %s", pdf_path)
             return None
+
+    def _read_source_pages(self, path: Path) -> tuple[int, list[dict[str, Any]]]:
+        """Read local text with its 1-based physical page, never an inferred page."""
+        try:
+            import fitz
+
+            if path.suffix.lower() != ".pdf" or path.stat().st_size > self.max_file_size_mb * 1024 * 1024:
+                return 0, []
+            with fitz.open(path) as document:
+                total = len(document)
+                if not document.is_pdf or total > self.max_pages or document.needs_pass:
+                    return 0, []
+                pages = []
+                for i, page in enumerate(document, start=1):
+                    text = page.get_text(sort=True).strip()
+                    if text:
+                        pages.append({"page": i, "text": text})
+                return total, pages
+        except Exception:
+            logger.debug("Source page evidence unavailable for %s", path, exc_info=True)
+            return 0, []
 
     def _precheck(self, pdf_path: Path) -> bool:
         """Pre-check file size and page count before conversion."""

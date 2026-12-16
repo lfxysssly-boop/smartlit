@@ -31,7 +31,7 @@ ai:
   default_granularity: "minimal"   # 提取粒度: minimal / standard / full_text
   max_retries: 3                   # 最大重试次数
   timeout_seconds: 120             # 超时时间
-  max_concurrent: 5                # 最大并发数
+  max_concurrent: 1                # 文档处理仅支持单工作线程
   temperature: 0.1                 # 温度参数
   cache_enabled: true              # 启用缓存
   input_format: "auto"             # 输入格式: auto / md / json

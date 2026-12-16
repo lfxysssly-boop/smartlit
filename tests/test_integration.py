@@ -133,7 +133,7 @@ class TestEndToEndPipeline:
         }
         call_count = {"parse": 0, "extract": 0, "save": 0}
 
-        def mock_parse(path):
+        def mock_parse(path, **kwargs):
             call_count["parse"] += 1
             return _make_parse_result(f"Content of {Path(path).name}")
 
@@ -359,7 +359,7 @@ class TestPerformanceBaseline:
 
         timings = {}
 
-        def timed_parse(path):
+        def timed_parse(path, **kwargs):
             start = time.perf_counter()
             result = _make_parse_result()
             timings["parse"] = time.perf_counter() - start

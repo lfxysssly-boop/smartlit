@@ -1,10 +1,14 @@
 """Enhanced Obsidian output with Dataview, Jinja2, Zotero links, update support."""
 from __future__ import annotations
 
+import json
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from prompts.extraction_schemas import ExtractedKnowledge
 from smartlit.utils.logger import setup_logger
@@ -48,6 +52,7 @@ class ObsidianWriter:
         self.add_source_link = add_source_link
         self.template_dir = Path(template_dir) if template_dir else None
         self.update_existing = update_existing
+        self._update_lock = threading.Lock()
         # Phase 3 T3.3: Knowledge graph settings
         self.generate_author_pages = generate_author_pages
         self.generate_topic_pages = generate_topic_pages
@@ -78,23 +83,71 @@ class ObsidianWriter:
         research_tags: list[str] | None = None,
         suggestions: list[str] | None = None,
         citation_verification: dict | None = None,
+        source_pdf: Path | None = None,
+        source_pages: dict[int, str] | None = None,
     ) -> Path:
         """Render knowledge to a Markdown file and return the path."""
         filename = self._sanitize_filename(knowledge.title)
         note_path = self.output_dir / f"{filename}.md"
 
-        if self.update_existing and note_path.exists():
-            return self._append_note(note_path, knowledge, source_path, zotero_key)
+        page_links = ""
+        if self.add_source_link and source_pdf is not None and source_pages:
+            uri = source_pdf.resolve().as_uri()
+            links = {
+                page: f"[第 {page} 页](<{uri}#page={page}>)" for page in source_pages
+            }
+            page_links = "\n\n## 来源页（PDF 物理页）\n\n" + "\n".join(
+                f"- {link}" for link in links.values()
+            ) + "\n"
+            normalized_pages = {
+                page: " ".join(text.split()).casefold() for page, text in source_pages.items()
+            }
+            verified = []
+            for i, finding in enumerate(knowledge.key_findings, start=1):
+                evidence = " ".join(finding.evidence.split()).casefold()
+                if len(evidence) < 12:
+                    continue
+                matches = [page for page, text in normalized_pages.items() if evidence in text]
+                if len(matches) == 1:
+                    verified.append(f"- 发现 {i}：{links[matches[0]]}")
+            if verified:
+                page_links += "\n证据原文定位（仅标注唯一匹配）\n\n" + "\n".join(verified) + "\n"
 
+        if self.update_existing:
+            with self._update_lock:
+                if note_path.is_file() and self._is_same_source(note_path, source_path):
+                    return self._append_note(note_path, knowledge, source_path, zotero_key, page_links)
+
+        content = self._render_content(
+            knowledge, source_path, zotero_key, category, quality_score, quality_issues,
+            needs_review, research_tags=research_tags, suggestions=suggestions,
+            citation_verification=citation_verification,
+        )
         counter = 1
-        while note_path.exists():
-            note_path = self.output_dir / f"{filename} ({counter}).md"
-            counter += 1
+        while True:
+            try:
+                with note_path.open("x", encoding="utf-8") as file:
+                    file.write(content + page_links)
+                logger.info("Note generated: %s", note_path)
+                return note_path
+            except FileExistsError:
+                # Atomically reserve a separate note for concurrent, same-title imports.
+                note_path = self.output_dir / f"{filename} ({counter}).md"
+                counter += 1
 
-        content = self._render_content(knowledge, source_path, zotero_key, category, quality_score, quality_issues, needs_review, research_tags=research_tags, suggestions=suggestions, citation_verification=citation_verification)
-        note_path.write_text(content, encoding="utf-8")
-        logger.info(f"Note generated: {note_path}")
-        return note_path
+    @staticmethod
+    def _is_same_source(note_path: Path, source_path: Path | None) -> bool:
+        if source_path is None:
+            return True  # Legacy callers without provenance opted into title-based updates.
+        try:
+            note = note_path.read_text(encoding="utf-8")
+            if not note.startswith("---\n"):
+                return False
+            _, frontmatter, _ = note.split("---\n", 2)
+            source = yaml.safe_load(frontmatter).get("source_file")
+            return bool(source) and Path(source).resolve() == source_path.resolve()
+        except (AttributeError, OSError, TypeError, ValueError, yaml.YAMLError):
+            return False
 
     def _render_content(
         self, k: ExtractedKnowledge, source_path: Path | None,
@@ -115,13 +168,13 @@ class ObsidianWriter:
 
     def _append_note(
         self, note_path: Path, k: ExtractedKnowledge,
-        source_path: Path | None, zotero_key: str | None,
+        source_path: Path | None, zotero_key: str | None, page_links: str = "",
     ) -> Path:
         separator = f"\n\n---\n\n## Updated ({datetime.now().strftime('%Y-%m-%d %H:%M')})\n\n"
         new_content = self._render_template(k, source_path, zotero_key)
         new_content = re.sub(r"^---\n.*?---\n", "", new_content, flags=re.DOTALL)
         existing = note_path.read_text(encoding="utf-8")
-        note_path.write_text(existing + separator + new_content, encoding="utf-8")
+        note_path.write_text(existing + separator + new_content + page_links, encoding="utf-8")
         logger.info(f"Note updated: {note_path}")
         return note_path
 
@@ -234,7 +287,7 @@ class ObsidianWriter:
             if citation_status:
                 lines.append(f'citation_status: {citation_status}')
         if source_path:
-            lines.append(f'source_file: "{source_path}"')
+            lines.append("source_file: " + json.dumps(str(source_path), ensure_ascii=False))
         lines.append("---\n")
         return "\n".join(lines)
 

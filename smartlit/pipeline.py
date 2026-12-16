@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,7 +26,7 @@ from smartlit.language_detector import LanguageDetector
 from smartlit.models import LiteratureRecord, ProcessingStatus
 from smartlit.obsidian_output import ObsidianWriter
 from smartlit.pdf_cleaner import PDFCleaner
-from smartlit.pdf_processor import PDFProcessor
+from smartlit.pdf_processor import PDFProcessor, ParseResult
 from smartlit.prompt_manager import PromptManager
 from smartlit.quality_validator import QualityValidator
 from smartlit.quality import QualityAssessor
@@ -146,6 +145,7 @@ class Pipeline:
             output_folder=self.config.obsidian.output_folder,
             link_style=self.config.obsidian.link_style,
             add_frontmatter=self.config.obsidian.add_frontmatter,
+            add_source_link=self.config.obsidian.add_source_link,
             template_dir=self.config.obsidian.template_dir,
             update_existing=self.config.obsidian.update_existing,
         )
@@ -171,7 +171,11 @@ class Pipeline:
         )
 
         self.scan_dir = scan_dir
-        self.max_concurrent = self.config.ai.max_concurrent
+        # One SQLite connection and shared parser state belong to this Pipeline.
+        # Keep legacy config readable, but never launch multiple record writers.
+        self.max_concurrent = 1
+        if self.config.ai.max_concurrent > 1:
+            logger.warning("Document processing uses one worker; ai.max_concurrent is capped at 1")
 
         self.vector_store = VectorStore(
             store_path=self.config.vector_store.path,
@@ -183,6 +187,8 @@ class Pipeline:
         )
         self.progress = self._empty_progress(len(self.db.get_all_records()))
         self.batch_size = batch_size
+        self.is_running = False
+        self._run_lock = threading.Lock()
 
     def _empty_progress(self, total: int = 0) -> dict[str, Any]:
         return {
@@ -215,102 +221,103 @@ class Pipeline:
         self,
         resume: bool = False,
         retry_failed: bool = False,
+        *,
+        paths: list[Path] | None = None,
+        scan_dir: Path | str | None = None,
     ) -> dict[str, Any]:
-        """Execute the full pipeline and return run statistics."""
+        """Run one job at a time on this Pipeline instance."""
+        with self._run_lock:
+            return self._run(resume, retry_failed, paths=paths, scan_dir=scan_dir)
 
-        # Phase 5: Start controller if provided
-        if self.controller:
-            self.controller.start()
+    def _run(
+        self,
+        resume: bool,
+        retry_failed: bool,
+        *,
+        paths: list[Path] | None,
+        scan_dir: Path | str | None,
+    ) -> dict[str, Any]:
+        if paths is not None and scan_dir is not None:
+            raise ValueError("Choose files or a directory, not both")
+        scoped = paths is not None or scan_dir is not None
+        if retry_failed and scoped:
+            raise ValueError("Scoped retry is not supported")
         stats = PipelineStats()
-        self._reset_progress(len(self.db.get_all_records()))
-
         if retry_failed:
             records = self.db.get_failed_records()
             stats.retried_failed = len(records)
-            if records:
+        elif resume and not scoped:
+            records = self.db.get_pending_records()
+            stats.scanned = len(records)
+        else:
+            if paths is None:
+                target = Path(scan_dir or self.scan_dir).expanduser()
+                logger.info("Scanning %s ...", target)
+                paths = self.scanner.scan(target)
+            stats.scanned = len(paths)
+            records = self._register_files(paths, stats, resume=resume)
+
+        self._reset_progress(len(records))
+        self.is_running = True
+        if self.controller:
+            self.controller.start()
+        try:
+            if self.batch_size > 0 and not retry_failed:
+                self._process_with_batches(records, stats)
+            else:
                 self._process_concurrent(records, stats)
             if self.config.report.save_summary:
                 self.report_manager.save_summary()
-            return stats.__dict__
+        finally:
+            self.is_running = False
+            if self.controller:
+                self.controller.stop()
 
-        # Resume: process pending records from DB
-        if resume:
-            records = self.db.get_pending_records()
-            stats.scanned = len(records)
-            if records:
-                if self.batch_size > 0:
-                    self._process_with_batches(records, stats)
-                else:
-                    self._process_concurrent(records, stats)
-            if self.config.report.save_summary:
-                self.report_manager.save_summary()
-            return stats.__dict__
+        if records:
+            logger.info(
+                "Pipeline complete: scanned=%d, new=%d, processed=%d, failed=%d, "
+                "converted=%d, validation_failed=%d, needs_manual=%d",
+                stats.scanned, stats.new_files, stats.processed, stats.failed,
+                stats.converted, stats.validation_failed, stats.needs_manual,
+            )
+        return {**vars(stats), "memory": self.memory_pool.stats.to_dict()}
 
-        # Scan for new files
-        logger.info("Scanning %s ...", self.scan_dir)
-        files = self.scanner.scan(self.scan_dir)
-        stats.scanned = len(files)
-
-        # Dedup and register
+    def _register_files(
+        self, paths: list[Path], stats: PipelineStats, *, resume: bool
+    ) -> list[LiteratureRecord]:
         records = []
-        for file_path in files:
-            fhash = file_sha256(file_path)
-            if self.db.exists_by_hash(fhash):
+        seen: set[str] = set()
+        for path in paths:
+            path = Path(path).resolve()
+            try:
+                fhash = file_sha256(path)
+            except OSError as exc:
+                logger.warning("Cannot read %s: %s", path, exc)
+                stats.failed += 1
+                continue
+            file_id = generate_file_id(path, fhash)
+            if fhash in seen:
                 stats.skipped_duplicates += 1
                 continue
-
+            seen.add(fhash)
+            if self.db.exists_by_hash(fhash):
+                existing = self.db.get_record(file_id) if resume else None
+                if existing and existing.status in {
+                    ProcessingStatus.PENDING, ProcessingStatus.SCANNING,
+                    ProcessingStatus.PARSING, ProcessingStatus.EXTRACTING,
+                    ProcessingStatus.SAVING,
+                }:
+                    records.append(existing)
+                else:
+                    stats.skipped_duplicates += 1
+                continue
             record = LiteratureRecord(
-                file_id=generate_file_id(file_path, fhash),
-                original_path=str(file_path),
-                file_hash=fhash,
-                title=file_path.stem,
+                file_id=file_id, original_path=path, file_hash=fhash, title=path.stem,
             )
             self.db.upsert_record(record)
             records.append(record)
             stats.new_files += 1
-
-        if not records:
-            logger.info("No new files to process.")
-            return stats.__dict__
-
-        # Process in batches or all at once
-        if self.batch_size > 0:
-            self._process_with_batches(records, stats)
-        else:
-            self._process_concurrent(records, stats)
-
-        # Save conversion summary
-        if self.config.report.save_summary:
-            self.report_manager.save_summary()
-
-        # Phase 5: Stop controller
-        if self.controller:
-            self.controller.stop()
-
-        # Close VectorStore gracefully
-        try:
-            self.vector_store.close()
-        except Exception:
-            logger.debug("VectorStore close failed", exc_info=True)
-
-        # Record memory stats
-        mem_stats = self.memory_pool.stats.to_dict()
-
-        logger.info(
-            "Pipeline complete: scanned=%d, new=%d, processed=%d, failed=%d, "
-            "converted=%d, validation_failed=%d, needs_manual=%d",
-            stats.scanned,
-            stats.new_files,
-            stats.processed,
-            stats.failed,
-            stats.converted,
-            stats.validation_failed,
-            stats.needs_manual,
-        )
-
-        result = stats.__dict__
-        result["memory"] = mem_stats
-        return result
+        return records
 
     def _process_batches(
         self,
@@ -400,7 +407,10 @@ class Pipeline:
         if ext != ".pdf":
             pdf_path = self._stage_convert(record, pdf_path, report, stats)
             if pdf_path is None:
-                self._finalize_failed(record, report, stats, "Format conversion failed")
+                self._finalize_failed(
+                    record, report, stats, "No usable conversion; manual PDF conversion required",
+                    manual=True,
+                )
                 self._update_progress(failed_delta=1)
                 return
 
@@ -409,13 +419,15 @@ class Pipeline:
         if ext != ".pdf":
             valid = self._stage_validate(pdf_path, report, stats)
             if not valid:
-                self._finalize_failed(record, report, stats, "Quality validation failed")
+                self._finalize_failed(record, report, stats, "Quality validation failed", manual=True)
                 self._update_progress(failed_delta=1)
                 return
 
+        # Link to the original physical pages. Cleaning may remove blank pages.
+        source_pdf = pdf_path
         report.record_stage_start("stage_3_pdf_cleaning")
         # --- Stage 3: PDF cleaning ---
-        cleaned_path = self._stage_clean(pdf_path, report, stats)
+        cleaned_path = self._stage_clean(pdf_path, report, stats, output_id=record.file_id)
         if cleaned_path is not None:
             pdf_path = cleaned_path
 
@@ -435,7 +447,9 @@ class Pipeline:
         self._update_progress(stage="pdf_parsing")
         # --- Stage 5: PDF parse ---
         self.db.update_status(record.file_id, ProcessingStatus.PARSING)
-        parse_result = self.pdf_processor.process(pdf_path)
+        parse_result = self.pdf_processor.process(
+            pdf_path, source_pdf=source_pdf, output_id=record.file_id,
+        )
         if parse_result is None:
             report.add_anomaly(
                 AnomalyLevel.ERROR, "parsing", "PDF parsing failed"
@@ -445,8 +459,6 @@ class Pipeline:
             return
 
         record.mineru_output_path = parse_result.raw_path
-        # Capture page count from parse result for RAG citations
-        _pages = parse_result.metadata.get("pages", 0) if parse_result.metadata else 0
         self.db.upsert_record(record)
         report.record_stage_end("stage_5_pdf_parse")
 
@@ -491,7 +503,6 @@ class Pipeline:
             return
 
         report.record_stage_end("stage_6_ai_extract")
-        stats.processed += 1
 
         report.record_stage_start("stage_7_quality")
         # --- Stage 7: Quality assessment ---
@@ -532,7 +543,16 @@ class Pipeline:
         self._update_progress(stage="obsidian_save")
         # --- Stage 9: Obsidian save ---
         self.db.update_status(record.file_id, ProcessingStatus.SAVING)
-        note_path = self.obsidian_writer.write(knowledge, record.original_path, quality_score=record.quality_score, quality_issues=record.quality_issues, needs_review=record.needs_review, category=record.category, research_tags=record.research_tags)
+        note_path = self.obsidian_writer.write(
+            knowledge, record.original_path, quality_score=record.quality_score,
+            quality_issues=record.quality_issues, needs_review=record.needs_review,
+            category=record.category, research_tags=record.research_tags,
+            source_pdf=parse_result.source_pdf if isinstance(parse_result, ParseResult) else None,
+            source_pages=(
+                {page["page"]: page["text"] for page in parse_result.page_texts}
+                if isinstance(parse_result, ParseResult) else None
+            ),
+        )
         record.obsidian_note_path = note_path
         record.title = knowledge.title
         record.authors = knowledge.authors
@@ -540,6 +560,8 @@ class Pipeline:
         record.doi = knowledge.doi
         self.db.upsert_record(record)
         self.db.update_status(record.file_id, ProcessingStatus.COMPLETED)
+        record.status = ProcessingStatus.COMPLETED
+        stats.processed += 1
         stats.notes_generated += 1
         self._update_progress(completed_delta=1)
 
@@ -548,35 +570,15 @@ class Pipeline:
         if self.config.vector_store.enabled and self.config.vector_store.auto_increment:
             try:
                 self._update_progress(stage="vector_indexing")
-                self.vector_store.add_documents(
-                    ids=[record.file_id],
-                    documents=[
-                        " ".join(
-                            [
-                                str(record.title or ""),
-                                ", ".join(str(a) for a in (record.authors or [])),
-                                str(record.year or ""),
-                                str(record.doi or ""),
-                                str(record.category or ""),
-                                ", ".join(str(t) for t in (record.research_tags or [])),
-                            ]
-                        ).strip()
-                    ],
-                    metadatas=[
-                        {
-                            "title": record.title,
-                            "year": record.year,
-                            "doi": record.doi,
-                            "category": record.category,
-                            "pages": _pages,
-                            "source": "pipeline_increment",
-                        }
-                    ],
-                )
+                self.vector_store.index_record(record)
                 report.record_stage_start("stage_10_vector_index")
                 report.record_stage_end("stage_10_vector_index")
             except Exception:
-                logger.debug("Incremental vector indexing failed for %s", record.file_id, exc_info=True)
+                report.add_anomaly(
+                    AnomalyLevel.WARNING, "vector_indexing",
+                    "Note was saved but could not be indexed for search.",
+                )
+                logger.warning("Incremental vector indexing failed for %s", record.file_id, exc_info=True)
 
         # Finalize report
         duration_ms = int((time.monotonic() - start_time) * 1000)
@@ -602,7 +604,9 @@ class Pipeline:
         import time as _time
 
         conv_start = _time.monotonic()
-        converted = self.format_converter.convert(pdf_path)
+        converted = self.format_converter.convert(
+            pdf_path, allow_stub=False, output_id=record.file_id,
+        )
         conv_duration = int((_time.monotonic() - conv_start) * 1000)
 
         report.conversion_duration_ms = conv_duration
@@ -614,7 +618,7 @@ class Pipeline:
                 "conversion",
                 "All conversion tiers failed for %s" % pdf_path.suffix,
             )
-            stats.failed += 1
+            stats.needs_manual += 1
             return None
 
         report.conversion_status = ConversionStatus.DEGRADED
@@ -662,13 +666,15 @@ class Pipeline:
         pdf_path: Path,
         report: "ConversionReport",
         stats: PipelineStats,
+        *,
+        output_id: str | None = None,
     ) -> Path | None:
         """Run PDF cleaning (password removal, rotation, cropping, blank page removal)."""
         if not self.config.cleaner.enabled:
             return None
 
         try:
-            cleaned = self.pdf_cleaner.clean(pdf_path)
+            cleaned = self.pdf_cleaner.clean(pdf_path, output_id=output_id)
             if cleaned is not None and cleaned != pdf_path:
                 report.cleaning_performed = True
                 report.metadata_cleaned = self.config.cleaner.remove_metadata
@@ -689,10 +695,12 @@ class Pipeline:
         report: "ConversionReport",
         stats: PipelineStats,
         reason: str,
+        *,
+        manual: bool = False,
     ) -> None:
-        """Handle a failed record: update DB, mark report, increment stats."""
+        """Record a failure without implying that every failed stage needs conversion."""
         self.db.update_status(record.file_id, ProcessingStatus.FAILED, reason)
-        report.conversion_status = ConversionStatus.NEEDS_MANUAL
+        report.conversion_status = ConversionStatus.NEEDS_MANUAL if manual else ConversionStatus.FAILED
         stats.failed += 1
 
         if self.config.report.save_individual:
@@ -722,41 +730,15 @@ class Pipeline:
         records: list[LiteratureRecord],
         stats: PipelineStats,
     ) -> None:
-        """Process records concurrently using a thread pool."""
-        if not records:
-            return
-
-        if self.max_concurrent <= 1 or len(records) == 1:
-            for record in records:
-                # Phase 5: Check stop before each record
-                if self.controller and self.controller.should_stop():
-                    logger.info("Stop signal received, halting pipeline")
-                    break
-                try:
-                    self._process_single(record, stats)
-                except Exception as e:
-                    logger.exception("Unhandled error processing %s", record.original_path)
-                    self.db.update_status(record.file_id, ProcessingStatus.FAILED, str(e))
-                    stats.failed += 1
-            return
-
-        lock = threading.Lock()
-
-        def _worker(record: LiteratureRecord) -> str:
-            # Phase 5: Check stop before processing
+        """Run records in order: parser state and SQLite are shared inside the job."""
+        for record in records:
             if self.controller and self.controller.should_stop():
-                return "skipped"
+                logger.info("Stop signal received, halting pipeline")
+                break
             try:
                 self._process_single(record, stats)
-                return "ok"
-            except Exception as e:
+            except Exception as exc:
                 logger.exception("Unhandled error processing %s", record.original_path)
-                self.db.update_status(record.file_id, ProcessingStatus.FAILED, str(e))
-                with lock:
-                    stats.failed += 1
-                return "fail"
-
-        with ThreadPoolExecutor(max_workers=self.max_concurrent) as executor:
-            futures = {executor.submit(_worker, rec): rec for rec in records}
-            for future in as_completed(futures):
-                future.result()
+                self.db.update_status(record.file_id, ProcessingStatus.FAILED, str(exc))
+                stats.failed += 1
+                self._update_progress(failed_delta=1)

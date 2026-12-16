@@ -121,4 +121,4 @@ def test_max_concurrent_from_config(pipeline_env):
     """Pipeline should read max_concurrent from AIConfig."""
     pipe = Pipeline(**pipeline_env)
     assert pipe.max_concurrent == pipe.config.ai.max_concurrent
-    assert pipe.max_concurrent == 5  # default
+    assert pipe.max_concurrent == 1  # default

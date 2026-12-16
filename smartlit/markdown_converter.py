@@ -111,7 +111,7 @@ class MarkdownConverter:
     # Public API
     # ------------------------------------------------------------------
 
-    def convert(self, file_path: Path) -> ConversionResult | None:
+    def convert(self, file_path: Path, *, output_id: str | None = None) -> ConversionResult | None:
         """Convert a document to Markdown using the configured backend.
 
         Phase 3 enhancements:
@@ -122,6 +122,8 @@ class MarkdownConverter:
         Returns a ``ConversionResult`` or ``None`` on failure.
         """
         file_path = Path(file_path)
+        if output_id is not None and not output_id.isalnum():
+            raise ValueError("Markdown output ID must be alphanumeric")
         if not file_path.exists():
             logger.error("File not found: %s", file_path)
             return None
@@ -155,7 +157,7 @@ class MarkdownConverter:
                     result.tables = self._extract_tables_from_markdown(result.markdown)
 
                 # Persist output
-                md_path = self.output_dir / f"{file_path.stem}.md"
+                md_path = self.output_dir / f"{output_id or file_path.stem}.md"
                 md_path.write_text(result.markdown, encoding="utf-8")
                 result.output_path = md_path
                 logger.info("Conversion complete: %s (%d chars)", file_path.name, len(result.markdown))

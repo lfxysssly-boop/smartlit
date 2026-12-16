@@ -3,387 +3,187 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect } from "react";
-import { Search, Filter, BookOpen, Database, Trash2, RefreshCw, ChevronDown, ChevronUp, Download, Eye, Tag, FileSpreadsheet } from "lucide-react";
-import { AcademicRecord } from "../types";
+import { useEffect, useState, type FormEvent } from "react";
+import { BookOpen, Database, Download, Eye, RefreshCw, Tag } from "lucide-react";
+import { errorText, requestJson } from "../api";
+import type { AcademicRecord } from "../types";
+
+interface Filters {
+  search: string;
+  category: string;
+  year: string;
+}
+
+interface RecordsPage {
+  records: AcademicRecord[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+const defaults: Filters = { search: "", category: "", year: "" };
+const statuses: Record<string, string> = {
+  pending: "待处理", scanning: "正在扫描", converting: "正在转换", parsing: "正在解析",
+  extracting: "正在提取", processing: "处理中", classifying: "正在分类", saving: "正在保存",
+  completed: "已完成", failed: "失败", skipped: "已跳过",
+};
+const frame = "bg-white border border-[#c1c8c3]/40 rounded-2xl shadow-academic";
+const field = "w-full bg-[#f1f5f1] border border-[#c1c8c3] rounded-xl px-3 py-2 text-xs";
+const button = "border border-[#c1c8c3] rounded-xl px-3 py-2 text-xs font-semibold hover:bg-[#ebefeb] disabled:opacity-50";
+const exportFormats = [["BIB", "bibtex"], ["RIS", "ris"], ["CSV", "csv"]] as const;
 
 export default function LiteratureLibrary() {
-  const [records, setRecords] = useState<AcademicRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  // Search and Filter variables
-  const [keyword, setKeyword] = useState("");
-  const [selectedCategory, setSelectedCategory] = useState("");
-  const [selectedYear, setSelectedYear] = useState("");
-
-  // Sidebar or selected detailed record
-  const [selectedRecord, setSelectedRecord] = useState<AcademicRecord | null>(null);
-  const [activeTabSub, setActiveTabSub] = useState<"abstract" | "findings">("abstract");
-
-  // Reclassification states
-  const [reclassInput, setReclassInput] = useState("");
-  const [isSyncing, setIsSyncing] = useState<string | null>(null);
-
-  // Static list categories
-  const categories = ["LLM评估", "AI生态与伦理", "强化学习与对齐", "计算机视觉", "AI伦理与生态", "学术伦理与偏好设置"];
+  const [draft, setDraft] = useState<Filters>(defaults);
+  const [filters, setFilters] = useState<Filters>(defaults);
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<RecordsPage | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failure, setFailure] = useState("");
+  const [selectedId, setSelectedId] = useState("");
 
   useEffect(() => {
-    fetchRecords();
-  }, [selectedCategory, selectedYear]);
-
-  const fetchRecords = async () => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ page: String(page), page_size: "20" });
+    for (const [name, value] of Object.entries(filters)) {
+      if (value) params.set(name, value);
+    }
     setLoading(true);
-    try {
-      const query = new URLSearchParams();
-      if (keyword) query.append("search", keyword);
-      if (selectedCategory) query.append("category", selectedCategory);
-      if (selectedYear) query.append("year", selectedYear);
+    setFailure("");
+    requestJson<RecordsPage>("/api/records?" + params, { signal: controller.signal })
+      .then((payload) => {
+        if (!Array.isArray(payload.records) || !Number.isFinite(payload.total)) {
+          throw new Error("后端未返回文献列表");
+        }
+        if (!controller.signal.aborted) setData(payload);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setData(null);
+        setFailure(errorText(error));
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [filters, page]);
 
-      const res = await fetch(`/api/records?${query.toString()}`);
-      const data = await res.json();
-      const recs = data.data?.records ?? data.records;
-      if (Array.isArray(recs)) {
-        setRecords(recs);
-        setSelectedRecord((current) =>
-          recs.find((record: AcademicRecord) => record.file_id === current?.file_id) ??
-          recs[0] ??
-          null
-        );
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  };
+  function apply(event: FormEvent) {
+    event.preventDefault();
+    setPage(1);
+    setFilters({ search: draft.search.trim(), category: draft.category.trim(), year: draft.year.trim() });
+  }
 
-  const handleSearchKeyPress = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") {
-      fetchRecords();
-    }
-  };
-
-  const syncToObsidian = async (id: string) => {
-    setIsSyncing(id);
-    try {
-      const res = await fetch(`/api/records/${id}/sync`, { method: "POST" });
-      if (res.ok) {
-        alert("✓ 成功将该文献的核心元数据同步到本地 Obsidian 双链库中！");
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setIsSyncing(null);
-    }
-  };
-
-  const classifyRecord = async (id: string) => {
-    if (!reclassInput.trim()) return;
-    try {
-      const res = await fetch(`/api/records/${id}/classify`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ category: reclassInput.trim() })
-      });
-      if (res.ok) {
-        setReclassInput("");
-        await fetchRecords();
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  const triggerExport = (format: "bibtex" | "ris" | "csv" | "json") => {
-    window.open(`/api/export/${format}`, "_blank");
-  };
+  const records = loading ? [] : data?.records ?? [];
+  const selected = records.find((record) => record.file_id === selectedId) ?? records[0];
+  const total = data?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / (data?.page_size || 20)));
 
   return (
     <div className="flex flex-col gap-6 w-full max-w-5xl mx-auto py-2">
-      {/* Page Title */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+      <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <h1 className="font-serif text-3xl font-bold text-[#163328] mb-1">我的学术书库</h1>
-          <p className="font-sans text-sm text-[#424844]">
-            检索和管理所有已解析的学术成果，查漏补缺。支持文献全方位检索、卡片内容审查，一键生成 LaTeX 引用格式。
-          </p>
+          <p className="text-sm text-[#424844]">按标题、作者、分类或年份查找文献，打开记录查看元数据和处理状态。</p>
         </div>
-        
-        {/* Export formatting group */}
         <div className="flex items-center gap-2">
-          <span className="font-sans text-xs text-[#727974] font-semibold uppercase">下载导出：</span>
-          <button 
-            onClick={() => triggerExport("bibtex")}
-            className="bg-[#ebefeb] hover:bg-[#dfe3e0] text-[#163328] border border-[#c1c8c3] rounded-xl px-2.5 py-1.5 font-sans text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1"
-          >
-            <Download className="w-3.5 h-3.5" /> BIB
-          </button>
-          <button 
-            onClick={() => triggerExport("ris")}
-            className="bg-[#ebefeb] hover:bg-[#dfe3e0] text-[#163328] border border-[#c1c8c3] rounded-xl px-2.5 py-1.5 font-sans text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1"
-          >
-            <Download className="w-3.5 h-3.5" /> RIS
-          </button>
-          <button 
-            onClick={() => triggerExport("csv")}
-            className="bg-[#ebefeb] hover:bg-[#dfe3e0] text-[#163328] border border-[#c1c8c3] rounded-xl px-2.5 py-1.5 font-sans text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" /> CSV
-          </button>
+          <span className="text-xs text-[#727974]">导出整个书库：</span>
+          {exportFormats.map(([label, format]) => (
+            <button key={format} type="button" className={button + " flex items-center gap-1"}
+              onClick={() => window.open("/api/export/" + format, "_blank", "noopener")}>
+              <Download className="size-3.5" /> {label}
+            </button>
+          ))}
         </div>
-      </div>
-
-      {/* Advanced Filter Header */}
-      <div className="bg-white border border-[#c1c8c3]/40 rounded-2xl p-4 shadow-academic grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-        {/* Search */}
-        <div className="md:col-span-5 relative">
-          <input
-            type="text"
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            onKeyDown={handleSearchKeyPress}
-            placeholder="搜索文章名称、作者或摘要结论..."
-            className="w-full bg-[#f1f5f1] border border-[#c1c8c3] rounded-xl pl-10 pr-4 py-2 text-xs focus:ring-1 focus:ring-[#163328] focus:outline-none placeholder-[#727974]"
-          />
-          <Search className="w-4 h-4 text-[#727974] absolute left-3.5 top-1/2 -translate-y-1/2" />
-        </div>
-
-        {/* Categories select */}
-        <div className="md:col-span-3">
-          <select
-            value={selectedCategory}
-            onChange={(e) => setSelectedCategory(e.target.value)}
-            className="w-full bg-[#f1f5f1] border border-[#c1c8c3] rounded-xl py-2 px-3 text-xs focus:ring-1 focus:ring-[#163328] focus:outline-none cursor-pointer text-[#424844]"
-          >
-            <option value="">所有学术分支</option>
-            {categories.map((cat, i) => (
-              <option key={i} value={cat}>{cat}</option>
-            ))}
-          </select>
-        </div>
-
-        {/* Year select */}
-        <div className="md:col-span-2">
-          <select
-            value={selectedYear}
-            onChange={(e) => setSelectedYear(e.target.value)}
-            className="w-full bg-[#f1f5f1] border border-[#c1c8c3] rounded-xl py-2 px-3 text-xs focus:ring-1 focus:ring-[#163328] focus:outline-none cursor-pointer text-[#424844]"
-          >
-            <option value="">所有发表年份</option>
-            <option value="2024">2024 年</option>
-            <option value="2023">2023 年</option>
-            <option value="2022">2022 年</option>
-            <option value="2021">2021 年</option>
-            <option value="2017">2017 年</option>
-          </select>
-        </div>
-
-        {/* Action Button */}
-        <div className="md:col-span-2 flex gap-2">
-          <button
-            onClick={fetchRecords}
-            className="flex-1 bg-[#163328] hover:bg-[#2d4a3e] text-white rounded-xl py-2 text-xs font-semibold cursor-pointer shadow-sm transition-colors flex items-center justify-center gap-1"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> 检索
-          </button>
-        </div>
-      </div>
-
-      {/* Main Dual Pane Grid (Browsing & Detail Collapsed Panels) */}
+      </header>
+      <form onSubmit={apply} className={frame + " p-4 grid gap-3 md:grid-cols-12 items-end"}>
+        <label className="md:col-span-5 text-xs">
+          标题或作者
+          <input value={draft.search} onChange={(event) => setDraft({ ...draft, search: event.target.value })}
+            placeholder="输入要查找的标题或作者" className={field + " mt-1"} />
+        </label>
+        <label className="md:col-span-3 text-xs">
+          分类
+          <input value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.target.value })}
+            placeholder="全部分类" className={field + " mt-1"} />
+        </label>
+        <label className="md:col-span-2 text-xs">
+          年份
+          <input type="number" min="1" max="9999" value={draft.year}
+            onChange={(event) => setDraft({ ...draft, year: event.target.value })}
+            placeholder="全部年份" className={field + " mt-1"} />
+        </label>
+        <button type="submit" className={"md:col-span-2 bg-[#163328] text-white " + button + " hover:text-[#163328]"}>检索</button>
+      </form>
+      {failure && <p role="alert" className={frame + " p-4 text-[#ba1a1a] text-sm"}>{failure}</p>}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        
-        {/* Left Side: Table List (7 columns) */}
-        <div className="lg:col-span-7 bg-white border border-[#c1c8c3]/40 rounded-2xl shadow-academic overflow-hidden">
-          <div className="p-4 border-b border-[#dfe3e0] bg-[#f1f5f1] flex justify-between items-center">
-            <h3 className="font-serif text-md font-bold text-[#163328] flex items-center gap-1.5">
-              <Database className="w-4 h-4 text-[#3d6656]" />
-              库内学术文献记录 ({records.length})
-            </h3>
+        <section aria-label="书库列表" aria-busy={loading} className={frame + " lg:col-span-7 overflow-hidden"}>
+          <div className="bg-[#f1f5f1] border-b border-[#dfe3e0] p-4">
+            <h2 className="font-serif text-md font-bold text-[#163328] flex items-center gap-1.5">
+              <Database className="size-4" /> 文献记录（{total}）
+            </h2>
           </div>
-
-          <div className="overflow-x-auto min-h-[350px]">
-            {records.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-20 text-center text-[#727974] gap-2">
-                <BookOpen className="w-10 h-10 stroke-1" />
-                <p className="text-sm">没有匹配到符合过滤条件的学术文章</p>
-                <p className="text-xs text-[#727974]">尝试输入更简短的关键词，或重置顶部的高级刷选条件。</p>
-              </div>
-            ) : (
-              <table className="w-full text-left font-sans border-collapse">
-                <thead>
-                  <tr className="bg-[#f1f5f1]/50 border-b border-[#dfe3e0] text-[#727974] text-[11px] uppercase tracking-wider font-semibold">
-                    <th className="py-3 px-4">文献名称与作者</th>
-                    <th className="py-3 px-3">学术分支</th>
-                    <th className="py-3 px-3">年份</th>
-                    <th className="py-3 px-4 text-right">状态</th>
+          <div className="overflow-x-auto min-h-48">
+            {loading ? <p className="p-6 text-sm text-[#727974]">正在加载书库…</p> : records.length ? (
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#f1f5f1]/50 text-[#727974]">
+                  <tr>
+                    <th scope="col" className="p-3">文献与作者</th>
+                    <th scope="col" className="p-3">分类</th>
+                    <th scope="col" className="p-3">年份</th>
+                    <th scope="col" className="p-3">状态</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ebefeb] text-xs text-[#181d1a]">
-                  {records.map((rec) => {
-                    const isSelected = selectedRecord?.file_id === rec.file_id;
-                    return (
-                      <tr
-                        key={rec.file_id}
-                        onClick={() => setSelectedRecord(rec)}
-                        className={`group cursor-pointer transition-colors hover:bg-[#c9ead9]/15 ${
-                          isSelected ? "bg-[#c9ead9]/30 font-semibold" : ""
-                        }`}
-                      >
-                        <td className="py-3 px-4">
-                          <div className="flex flex-col gap-0.5">
-                            <span className="text-[#163328] group-hover:text-[#3d6656] line-clamp-1">
-                              {rec.title}
-                            </span>
-                            <span className="text-[#727974] font-medium text-[11px]">
-                              {Array.isArray(rec.authors) ? rec.authors.join(", ") : rec.authors}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 whitespace-nowrap">
-                          <span className="bg-[#ebefeb] border border-[#c1c8c3]/40 text-[#163328] px-2.5 py-0.5 rounded text-[10px] font-medium">
-                            {rec.category}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3">
-                          {rec.year}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="flex items-center justify-end gap-2">
-                            <span className={`w-2 h-2 rounded-full ${
-                              rec.status === "completed" 
-                                ? "bg-[#3d6656]" 
-                                : rec.status === "processing" 
-                                ? "bg-[#c8f17a] animate-pulse" 
-                                : "bg-[#ba1a1a]"
-                            }`} title={rec.status === "completed" ? "完成" : "提取中"} />
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                <tbody className="divide-y divide-[#ebefeb]">
+                  {records.map((record) => (
+                    <tr key={record.file_id} className={selected?.file_id === record.file_id ? "bg-[#c9ead9]/30" : ""}>
+                      <td className="p-3">
+                        <button type="button" aria-pressed={selected?.file_id === record.file_id} onClick={() => setSelectedId(record.file_id)}
+                          className="text-left font-semibold text-[#163328] hover:underline">{record.title || "未命名文献"}</button>
+                        <div className="mt-1 text-[#727974]">{record.authors.join("、") || "未记录作者"}</div>
+                      </td>
+                      <td className="p-3">{record.category || "未分类"}</td>
+                      <td className="p-3">{record.year ?? "—"}</td>
+                      <td className="p-3">{statuses[record.status] ?? record.status}</td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
-            )}
+            ) : !failure && <div className="p-8 text-center text-[#727974]">
+              <BookOpen className="size-8 mx-auto mb-2" />
+              <p>没有符合条件的文献</p>
+            </div>}
           </div>
-        </div>
-
-        {/* Right Side: Detailed Card Panel (5 columns) */}
-        <div className="lg:col-span-5 bg-white border border-[#c1c8c3]/40 rounded-2xl p-5 shadow-academic flex flex-col gap-4 relative">
-          {selectedRecord ? (
-            <>
-              {/* Card Meta Header */}
-              <div className="border-b border-[#dfe3e0] pb-3">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="bg-[#bdead5] text-[#254e3f] font-sans text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded">
-                    {selectedRecord.category}
-                  </span>
-                </div>
-
-                <h3 className="font-serif text-lg font-bold text-[#163328] leading-tight mb-1.5">
-                  {selectedRecord.title}
-                </h3>
-                <p className="font-sans text-xs text-[#727974] italic">
-                  发表自: {Array.isArray(selectedRecord.authors) ? selectedRecord.authors.join(", ") : selectedRecord.authors} ({selectedRecord.year})
-                </p>
-              </div>
-
-              {/* Sub-tab selection (Abstract / Key findings) */}
-              <div className="flex border-b border-[#ebefeb] bg-[#f1f5f1] rounded-xl p-[3px]">
-                <button
-                  onClick={() => setActiveTabSub("abstract")}
-                  className={`flex-1 py-1.5 rounded-lg text-center font-sans text-xs font-semibold cursor-pointer transition-all ${
-                    activeTabSub === "abstract"
-                      ? "bg-white text-[#163328] shadow-sm"
-                      : "text-[#727974] hover:text-[#163328]"
-                  }`}
-                >
-                  文献摘要 (Abstract)
+          <div className="border-t border-[#ebefeb] p-3 flex gap-3 items-center justify-center text-xs">
+            <button type="button" className={button} disabled={loading || page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
+            <span>第 {page} / {pages} 页</span>
+            <button type="button" className={button} disabled={loading || page >= pages} onClick={() => setPage(page + 1)}>下一页</button>
+          </div>
+        </section>
+        <section aria-label="文献详情" className={frame + " lg:col-span-5 p-5 text-sm"}>
+          {selected ? <>
+            <h2 className="font-serif text-lg font-bold text-[#163328] mb-4">{selected.title || "未命名文献"}</h2>
+            <dl className="grid grid-cols-[auto_1fr] gap-3">
+              <dt>作者</dt><dd>{selected.authors.join("、") || "未记录"}</dd>
+              <dt>年份</dt><dd>{selected.year ?? "未记录"}</dd>
+              <dt>分类</dt><dd>{selected.category || "未分类"}</dd>
+              <dt>状态</dt><dd>{statuses[selected.status] ?? selected.status}</dd>
+            </dl>
+            {selected.error_message && <p className="text-[#ba1a1a] mt-4 break-words">处理信息：{selected.error_message}</p>}
+            {selected.abstract && <p className="mt-4 whitespace-pre-line">{selected.abstract}</p>}
+            <div className="border-t border-[#ebefeb] mt-4 pt-3 space-y-2">
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className={button + " flex items-center gap-1"} disabled>
+                  <Tag className="size-3.5" /> 重分类
                 </button>
-                <button
-                  onClick={() => setActiveTabSub("findings")}
-                  className={`flex-1 py-1.5 rounded-lg text-center font-sans text-xs font-semibold cursor-pointer transition-all ${
-                    activeTabSub === "findings"
-                      ? "bg-white text-[#163328] shadow-sm"
-                      : "text-[#727974] hover:text-[#163328]"
-                  }`}
-                >
-                  提炼核心结论 ({selectedRecord.keyFindings?.length || 0})
+                <button type="button" className={button + " flex items-center gap-1"} disabled>
+                  <RefreshCw className="size-3.5" /> 手动同步到 Obsidian
                 </button>
               </div>
-
-              {/* Collapsed Panel Content Box */}
-              <div className="flex-1 overflow-y-auto max-h-56 pr-1">
-                {activeTabSub === "abstract" ? (
-                  <p className="font-sans text-xs text-[#181d1a] leading-relaxed text-justify whitespace-pre-line">
-                    {selectedRecord.abstract ?? "当前记录未提供摘要。"}
-                  </p>
-                ) : (
-                  <ul className="space-y-2">
-                    {selectedRecord.keyFindings && selectedRecord.keyFindings.length > 0 ? (
-                      selectedRecord.keyFindings.map((finding, idx) => (
-                        <li key={idx} className="flex gap-2 text-xs text-[#181d1a] leading-relaxed">
-                          <span className="text-[#3d6656] font-bold font-mono">[{idx + 1}]</span>
-                          <span>{finding}</span>
-                        </li>
-                      ))
-                    ) : (
-                      <p className="text-xs text-[#727974] italic text-center py-4">无当前文献提炼结论，等待流水线提取。</p>
-                    )}
-                  </ul>
-                )}
-              </div>
-
-              {/* Action operations */}
-              <div className="border-t border-[#ebefeb] pt-4 space-y-3">
-                
-                {/* Categorization operations */}
-                <div className="flex gap-2 items-center">
-                  <div className="relative flex-1">
-                    <input
-                      type="text"
-                      value={reclassInput}
-                      onChange={(e) => setReclassInput(e.target.value)}
-                      placeholder="修改或标记新分类..."
-                      className="w-full bg-[#f1f5f1] border border-[#c1c8c3] rounded-xl px-3 py-1.5 text-xs text-[#181d1a] focus:outline-none"
-                    />
-                    <Tag className="w-3.5 h-3.5 text-[#727974] absolute right-3 top-1/2 -translate-y-1/2" />
-                  </div>
-                  <button
-                    onClick={() => classifyRecord(selectedRecord.file_id)}
-                    className="bg-[#ebefeb] hover:bg-[#dfe3e0] text-[#163328] font-sans text-xs font-semibold px-4 py-1.5 border border-[#c1c8c3] rounded-xl cursor-pointer"
-                  >
-                    重分类
-                  </button>
-                </div>
-
-                {/* Local Syncing to Obsidian triggers */}
-                <button
-                  onClick={() => syncToObsidian(selectedRecord.file_id)}
-                  className="w-full bg-[#163328] hover:bg-[#2d4a3e] text-white rounded-xl py-2 font-sans text-xs font-semibold cursor-pointer shadow-sm flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  {isSyncing === selectedRecord.file_id ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      正在极速同步卡片...
-                    </>
-                  ) : (
-                    <>
-                      <RefreshCw className="w-4 h-4" />
-                      同步该手稿至 Obsidian 知识图谱
-                    </>
-                  )}
-                </button>
-              </div>
-            </>
-          ) : (
-            <div className="flex flex-col items-center justify-center h-80 text-center text-[#727974] gap-2">
-              <Eye className="w-10 h-10 stroke-1" />
-              <p className="text-sm font-semibold">未选择文献</p>
-              <p className="text-xs">在左侧书库列表中选择一份记录，查看详情元数据及核心摘引结论。</p>
+              <p className="text-xs text-[#727974]">后端尚不支持在这里重分类或手动重写笔记。处理完成时，笔记会按后端设置保存到本地 Obsidian 仓库。</p>
             </div>
-          )}
-        </div>
-
+          </> : <div className="p-8 text-center text-[#727974]">
+            <Eye className="size-8 mx-auto mb-2" />
+            <p>未选择文献</p>
+          </div>}
+        </section>
       </div>
     </div>
   );

@@ -37,7 +37,7 @@ class AIConfig(BaseModel):
     default_granularity: Literal["minimal", "standard", "full_text"] = "minimal"
     max_retries: int = 3
     timeout_seconds: int = 120
-    max_concurrent: int = 5
+    max_concurrent: int = 1
     temperature: float = 0.1
     cache_enabled: bool = True
     default_template: str = "default"
