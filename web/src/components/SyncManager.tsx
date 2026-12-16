@@ -4,7 +4,7 @@
  */
 
 import { useState } from "react";
-import { CloudSync, RefreshCw, Radio, Link2, CheckCircle2, AlertTriangle, Play, HelpCircle } from "lucide-react";
+import { RefreshCw, Radio, Link2, CheckCircle2, AlertTriangle, Play, HelpCircle } from "lucide-react";
 import { useToast } from "./Toast";
 
 export default function SyncManager() {

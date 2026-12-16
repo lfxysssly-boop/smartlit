@@ -105,6 +105,7 @@ class Pipeline:
             output_dir=output_dir,
             memory_limit_mb=self.config.mineru.memory_limit_mb,
             backend=self.config.mineru.backend,
+            allow_cloud_upload=self.config.mineru.enabled and self.config.mineru.allow_cloud_upload,
             api_token=self.config.mineru.api_token,
             api_token_env=self.config.mineru.api_token_env,
             api_base_url=self.config.mineru.api_base_url,
@@ -434,7 +435,7 @@ class Pipeline:
         self._update_progress(stage="pdf_parsing")
         # --- Stage 5: PDF parse ---
         self.db.update_status(record.file_id, ProcessingStatus.PARSING)
-        parse_result = self.pdf_processor.process(str(pdf_path))
+        parse_result = self.pdf_processor.process(pdf_path)
         if parse_result is None:
             report.add_anomaly(
                 AnomalyLevel.ERROR, "parsing", "PDF parsing failed"

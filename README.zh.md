@@ -4,7 +4,6 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10--3.13-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-1340%20passed-green)]()
 [![Version](https://img.shields.io/badge/version-0.0.1-blue)]()
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)]()
 
@@ -19,9 +18,9 @@ SmartLit 自动化完成学术文献的完整生命周期管理：文件扫描�
 - **知识综述生成**：4 类学术综述（研究现状、方法对比、文献综述、空白分析），附带引用验证
 - **多格式支持**：PDF、DOCX、LaTeX、Markdown、HTML，以及中文学术格式（CAJ、NH、KDH、WD、VIP）
 - **Obsidian 集成**：自动生成结构化笔记，支持 Dataview 元数据、Wiki 链接和知识图谱
-- **向量检索**：基于 ChromaDB 的语义搜索，生产级优化（10 万向量查询 <50ms）
-- **CAJ 原生解析**：直接解析 CAJ v7.x 文件，成功率 95%+；v6.x 和加密文件优雅降级
-- **内存池管理**：GC 触发的内存管理，100 篇批量处理峰值 <500MB
+- **向量检索**：使用 ChromaDB 建索引和查询
+- **CAJ 文件识别**：识别部分格式，转换依赖外部工具
+- **内存管理**：批处理时跟踪内存使用情况
 - **实时进度**：WebSocket 流水线监控，支持暂停/继续/停止控制
 - **Web 界面**：React 19 + TypeScript + TailwindCSS 仪表板，8 个标签页
 - **多目标同步**：Notion、飞书多维表格、Webhook 通知（HMAC-SHA256 签名）
@@ -31,18 +30,18 @@ SmartLit 自动化完成学术文献的完整生命周期管理：文件扫描�
 
 SmartLit 追求实用而非完美。请注意以下事项：
 
-- **CAJ 格式**：v7.x 文件成功率约 95%；v6.x 和加密 CAJ 文件将降级为手动 PDF 转换指引
+- **CAJ 格式**：识别文件头不等于成功提取正文。转换需另装 `caj2pdf` 等工具；占位 PDF 只表示需要手动转换。
 - **RAG 回答**：AI 回答会附带来源页码，但重要内容请核对原文
 - **大文件处理**：处理超过 100 页的 PDF 或 50 篇以上的批量任务可能消耗较多内存（>500MB），建议分批处理
-- **OCR**：默认关闭，扫描文档需在配置中启用 `mineru.enable_ocr: true`
+- **OCR**：默认的 MarkItDown 适用于文本型 PDF。检测到扫描件不代表能执行 OCR，需另配支持 OCR 的解析器。
 - **水印处理**：基础水印抑制可处理标准学术水印图案，复杂水印可能无法完全去除
 
 ## 快速开始
 
 ### 环境要求
 
-- Python 3.10 - 3.13（推荐 3.11；3.12-3.13 可用但未全面测试；3.14 暂不支持）
-- Node.js 18+
+- 推荐 Python 3.11 或 3.12。包元数据中更宽的版本范围并不代表全部经过测试。
+- Node.js 22.12+
 - Git
 
 ### 安装
@@ -57,7 +56,7 @@ pip install -e .
 
 # 安装前端依赖并构建
 cd web
-npm install
+npm ci
 npm run build
 cd ..
 ```
@@ -65,23 +64,27 @@ cd ..
 ### 运行
 
 ```bash
-# 启动服务
-smartlit run
+# 从仓库根目录启动本机 API（使用代码默认值，不读取 YAML）
+python -m uvicorn smartlit.api:create_app --factory --host 127.0.0.1 --port 2659
 
 # 打开 Web 界面
 # http://127.0.0.1:2659/
 ```
 
-### 运行测试
+仅在本机使用。浏览器界面不会自动附加 API 令牌。见[本地运行指南](docs/deployment.md)。
+
+### 本地测试
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/
+python -m pytest tests/test_api_route_contract.py tests/test_local_parsing.py tests/test_package_resources.py --timeout=30 -q
 ```
 
 ## 配置说明
 
-编辑 `config.default.yaml` 或设置环境变量。关键配置项：
+CLI 使用 `config.default.yaml`，也可以用 `python -m smartlit init` 生成 `config.yaml`，再用 `python -m smartlit run --config config.yaml --dry-run` 只预览扫描结果。`run` 是处理命令，不是 Web 服务。
+
+**文档上传权限**：默认用本机 MarkItDown。选择 MinerU 云端后端后，仍需在受信任的 CLI 配置中明确设置 `mineru.allow_cloud_upload: true` 才会上传文件名和文档。旧配置、令牌和自动回退不会单独开启上传。启用前请核实服务商的数据留存政策。该开关仅控制 MinerU，不阻止 AI 提取或分类服务接收解析文本，也不影响其他同步服务。详见[配置参考](docs/configuration-reference.md)。
 
 | 配置项 | 默认值 | 说明 |
 |-------|--------|------|
@@ -143,8 +146,6 @@ web/                   # React 前端（Vite + TypeScript）
 ## 已知限制
 
 - **Python 3.14**：因依赖兼容性问题暂不支持（Pydantic、ChromaDB）
-- **Python 3.12-3.13**：功能可用但未在 CI 中全面测试
-- **test_markdown_converter.py**：特定条件下存在挂起问题（CI 中已跳过）
 - **CAJ/NH/KDH 格式**：NH/KDH 无可用的开源解析器；CAJ v6.x 和加密文件需手动转换为 PDF
 - **水印去除**：可处理标准学术水印图案，复杂水印可能无法完全去除
 - **RAG 延迟**：首次查询可能较慢（约 5-10 秒），因 ChromaDB 需加载向量索引

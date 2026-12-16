@@ -349,12 +349,15 @@ def init(output_path: str = typer.Option("config.yaml", "--output", "-o")):
     """生成默认配置文件"""
     import shutil
 
-    default_config = Path(__file__).parent.parent / "config.default.yaml"
-    if default_config.exists():
+    default_config = Path(__file__).with_name("config.default.yaml")
+    if not default_config.is_file():  # Source checkout or editable installation.
+        default_config = Path(__file__).resolve().parents[1] / "config.default.yaml"
+    if default_config.is_file():
         shutil.copy(default_config, output_path)
         console.print(f"[green]配置文件已生成: {output_path}[/green]")
     else:
         console.print("[red]未找到默认配置模板[/red]")
+        raise typer.Exit(code=1)
 
 
 @app.command()

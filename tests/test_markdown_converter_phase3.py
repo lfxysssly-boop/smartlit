@@ -40,7 +40,7 @@ class TestMarkdownConverterPhase3Init:
 
     def test_fallback_chain_order(self):
         mc = MarkdownConverter()
-        assert mc._fallback_chain == ["cloud_agent", "cloud_v4", "local_cli", "markitdown"]
+        assert mc._fallback_chain == ["local_cli", "markitdown"]
 
 
 # =====================================================================
@@ -118,8 +118,10 @@ class TestAutoFallback:
         mc = MarkdownConverter()
         mc._dispatch_with_backend = MagicMock(return_value=None)
         result = mc._try_fallback(Path("test.pdf"), "cloud_agent")
-        # Should have tried cloud_v4, local_cli, markitdown
-        assert mc._dispatch_with_backend.call_count == 3
+        # Failed cloud conversions may only fall back to local parsers.
+        assert [entry.args[1] for entry in mc._dispatch_with_backend.call_args_list] == [
+            "local_cli", "markitdown"
+        ]
 
     def test_try_fallback_stops_on_success(self):
         mc = MarkdownConverter()
@@ -149,7 +151,7 @@ class TestAutoFallback:
         mc._dispatch_with_backend = MagicMock(return_value=None)
         result = mc._try_fallback(Path("test.pdf"), "unknown")
         # Should try from index 0 (since unknown is not in chain)
-        assert mc._dispatch_with_backend.call_count == 4
+        assert mc._dispatch_with_backend.call_count == 2
 
 
 # =====================================================================

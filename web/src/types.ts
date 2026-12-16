@@ -14,6 +14,7 @@ export interface AcademicRecord {
   // Optional fields for extended display
   journal?: string;
   abstract?: string;
+  keyFindings?: string[];
   url?: string;
 }
 

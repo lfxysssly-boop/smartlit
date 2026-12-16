@@ -25,7 +25,8 @@ try:
     from fastapi import FastAPI, HTTPException, Depends, Query, WebSocket, WebSocketDisconnect, Request
     from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
     from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
-    from starlette.staticfiles import StaticFiles
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.routing import APIRoute
     from pydantic import BaseModel
     _DEPS_AVAILABLE = True
 except ImportError:
@@ -852,7 +853,7 @@ def create_app(
     # --- /api/ prefix route aliases for frontend ---
     _api_excluded_paths = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/{full_path:path}", "/ws/progress"}
     for _route in list(app.routes):
-        if not hasattr(_route, "methods"):
+        if not isinstance(_route, APIRoute):
             continue
         if _route.path in _api_excluded_paths:
             continue
@@ -862,6 +863,8 @@ def create_app(
                 _api_path,
                 endpoint=_route.endpoint,
                 methods=[_method],
+                dependencies=list(_route.dependencies),
+                response_model=_route.response_model,
             )
 
 

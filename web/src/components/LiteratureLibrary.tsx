@@ -4,7 +4,7 @@
  */
 
 import { useState, useEffect } from "react";
-import { Search, Filter, BookOpen, Database, Trash2, RefreshCw, ChevronDown, ChevronUp, Download, Eye, Tag, Globe, FileSpreadsheet } from "lucide-react";
+import { Search, Filter, BookOpen, Database, Trash2, RefreshCw, ChevronDown, ChevronUp, Download, Eye, Tag, FileSpreadsheet } from "lucide-react";
 import { AcademicRecord } from "../types";
 
 export default function LiteratureLibrary() {
@@ -42,13 +42,13 @@ export default function LiteratureLibrary() {
       const res = await fetch(`/api/records?${query.toString()}`);
       const data = await res.json();
       const recs = data.data?.records ?? data.records;
-        if (recs) {
-          setRecords(recs);
-        // By default, select the first record as reading context
-        const recs = data.data?.records ?? data.records;
-        if (recs && recs.length > 0 && !selectedRecord) {
-          setSelectedRecord(recs[0]);
-        }
+      if (Array.isArray(recs)) {
+        setRecords(recs);
+        setSelectedRecord((current) =>
+          recs.find((record: AcademicRecord) => record.file_id === current?.file_id) ??
+          recs[0] ??
+          null
+        );
       }
     } catch (e) {
       console.error(e);
@@ -87,18 +87,14 @@ export default function LiteratureLibrary() {
       });
       if (res.ok) {
         setReclassInput("");
-        fetchRecords();
-        // Refresh detail card
-        const updatedRes = await fetch(`/api/status/${id}`);
-        const updated = await updatedRes.json();
-        setSelectedRecord(updated);
+        await fetchRecords();
       }
     } catch (e) {
       console.error(e);
     }
   };
 
-  const triggerExport = (format: "bib" | "ris" | "csv" | "json") => {
+  const triggerExport = (format: "bibtex" | "ris" | "csv" | "json") => {
     window.open(`/api/export/${format}`, "_blank");
   };
 
@@ -117,7 +113,7 @@ export default function LiteratureLibrary() {
         <div className="flex items-center gap-2">
           <span className="font-sans text-xs text-[#727974] font-semibold uppercase">下载导出：</span>
           <button 
-            onClick={() => triggerExport("bib")}
+            onClick={() => triggerExport("bibtex")}
             className="bg-[#ebefeb] hover:bg-[#dfe3e0] text-[#163328] border border-[#c1c8c3] rounded-xl px-2.5 py-1.5 font-sans text-xs font-semibold cursor-pointer transition-colors flex items-center gap-1"
           >
             <Download className="w-3.5 h-3.5" /> BIB
@@ -219,7 +215,7 @@ export default function LiteratureLibrary() {
                     <th className="py-3 px-4">文献名称与作者</th>
                     <th className="py-3 px-3">学术分支</th>
                     <th className="py-3 px-3">年份</th>
-                    <th className="py-3 px-4 text-right">大小 / 状态</th>
+                    <th className="py-3 px-4 text-right">状态</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#ebefeb] text-xs text-[#181d1a]">
@@ -253,7 +249,6 @@ export default function LiteratureLibrary() {
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="flex items-center justify-end gap-2">
-                            <span className="text-[#727974] text-[10px]">{rec.size || "1.2 MB"}</span>
                             <span className={`w-2 h-2 rounded-full ${
                               rec.status === "completed" 
                                 ? "bg-[#3d6656]" 
@@ -282,10 +277,6 @@ export default function LiteratureLibrary() {
                   <span className="bg-[#bdead5] text-[#254e3f] font-sans text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded">
                     {selectedRecord.category}
                   </span>
-                  <div className="flex items-center gap-1 text-[#3d6656] font-semibold text-xs">
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>{selectedRecord.relevance}% 语义相关度</span>
-                  </div>
                 </div>
 
                 <h3 className="font-serif text-lg font-bold text-[#163328] leading-tight mb-1.5">
@@ -324,7 +315,7 @@ export default function LiteratureLibrary() {
               <div className="flex-1 overflow-y-auto max-h-56 pr-1">
                 {activeTabSub === "abstract" ? (
                   <p className="font-sans text-xs text-[#181d1a] leading-relaxed text-justify whitespace-pre-line">
-                    {selectedRecord.abstract}
+                    {selectedRecord.abstract ?? "当前记录未提供摘要。"}
                   </p>
                 ) : (
                   <ul className="space-y-2">

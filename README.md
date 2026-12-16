@@ -4,7 +4,6 @@ Academic Literature Intelligent Processing System
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10--3.13-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-1340%20passed-green)]()
 [![Version](https://img.shields.io/badge/version-0.0.1-blue)]()
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)]()
 
@@ -19,9 +18,9 @@ SmartLit automates the full lifecycle of academic literature: scanning, deduplic
 - **Knowledge Synthesis**: 4 types of academic synthesis (research status, methodology comparison, literature review, gap analysis) with citation verification
 - **Multi-format Support**: PDF, DOCX, LaTeX, Markdown, HTML, plus Chinese academic formats (CAJ, NH, KDH, WD, VIP)
 - **Obsidian Integration**: Auto-generate structured notes with Dataview-compatible frontmatter, wiki links, and knowledge graph
-- **Vector Search**: ChromaDB-backed semantic search with production-grade optimization (<50ms query at 100k vectors)
-- **CAJ Native Parser**: Direct CAJ v7.x parsing with 95%+ success rate; v6.x and encrypted files fall back gracefully
-- **Memory Pool**: GC-triggered memory management for batch processing (<500MB peak at 100 papers)
+- **Vector Search**: ChromaDB-backed indexing and retrieval
+- **CAJ detection**: Recognize selected variants and use external conversion tools
+- **Memory management**: Track usage during batch processing
 - **Real-time Progress**: WebSocket pipeline monitoring with pause/resume/stop controls
 - **Web UI**: React 19 + TypeScript + TailwindCSS dashboard with 8 tab pages
 - **Multi-Target Sync**: Notion, Feishu (Lark) Bitable, webhook notifications with HMAC-SHA256 signing
@@ -31,18 +30,18 @@ SmartLit automates the full lifecycle of academic literature: scanning, deduplic
 
 SmartLit aims to be practical, not perfect. Here's what you should know:
 
-- **CAJ format**: ~95% success rate for v7.x files; v6.x files and password-encrypted CAJs fall back to manual PDF conversion guidance
+- **CAJ**: Header detection is not document extraction. Conversion needs an external tool such as `caj2pdf`. A placeholder PDF is a manual conversion notice, not a successful parse.
 - **RAG answers**: Always cite sources with page numbers, but verify important claims against the original paper
 - **Large files**: Processing PDFs >100 pages or batches >50 files may use significant memory (>500MB); use batch processing for large workloads
-- **OCR**: Not enabled by default; enable `mineru.enable_ocr: true` in config for scanned documents
+- **OCR**: The default MarkItDown parser targets text PDFs. Detecting a scan is not OCR; configure an OCR-capable backend separately.
 - **Watermarks**: Basic watermark level suppression works for standard academic watermark patterns; complex watermarks may not be fully removed
 
 ## Quick Start
 
 ### Prerequisites
 
-- Python 3.10 - 3.13 (recommended: 3.11; Python 3.12-3.13 usable but not fully tested; Python 3.14 not yet supported)
-- Node.js 18+
+- Use Python 3.11 or 3.12. The wider package metadata range is not a verified support matrix.
+- Node.js 22.12+
 - Git
 
 ### Installation
@@ -57,7 +56,7 @@ pip install -e .
 
 # Install frontend dependencies and build
 cd web
-npm install
+npm ci
 npm run build
 cd ..
 ```
@@ -65,23 +64,27 @@ cd ..
 ### Running
 
 ```bash
-# Start the server
-smartlit run
+# Start the loopback-only API using code defaults (not config.default.yaml)
+python -m uvicorn smartlit.api:create_app --factory --host 127.0.0.1 --port 2659
 
 # Open the web UI
 # http://127.0.0.1:2659/
 ```
 
-### Running Tests
+Keep the API on loopback. This baseline does not validate remote access or external providers.
+
+### Local tests
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/
+python -m pytest tests/test_api_route_contract.py tests/test_local_parsing.py tests/test_package_resources.py --timeout=30 -q
 ```
 
 ## Configuration
 
-Edit `config.default.yaml` or set environment variables. Key settings:
+The CLI reads `config.default.yaml` by default. To start with a separate file, run `python -m smartlit init`, then `python -m smartlit run --config config.yaml --dry-run` to preview the scan. The `run` command processes papers; it does not start the API.
+
+**Document uploads:** Parsing defaults to local MarkItDown. A selected MinerU cloud backend also needs `mineru.allow_cloud_upload: true` in a trusted CLI config to send filenames and documents. Existing configs, tokens and automatic fallbacks do not grant consent. Check the provider’s retention policy first. This switch only controls MinerU: AI extraction and classification can still send parsed text to model providers, and sync services are separate. See the [local guide](docs/deployment.md).
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -143,8 +146,6 @@ web/                   # React frontend (Vite + TypeScript)
 ## Known Limitations
 
 - **Python 3.14**: Not yet supported due to dependency compatibility (Pydantic, ChromaDB)
-- **Python 3.12-3.13**: Functionally usable but not fully tested in CI
-- **test_markdown_converter.py**: Has a known hang issue under certain conditions; skipped in CI
 - **CAJ/NH/KDH formats**: No open-source parser available for NH/KDH; CAJ v6.x and encrypted files require manual PDF conversion
 - **Watermark removal**: Basic academic watermark patterns are handled; complex watermarks may not be fully removed
 - **RAG latency**: First query may be slow (~5-10s) while ChromaDB loads the vector index

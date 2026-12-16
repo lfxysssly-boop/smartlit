@@ -29,7 +29,10 @@ ai:
 
 mineru:
   enabled: true
-  backend: "cloud_agent"
+  backend: "markitdown"
+  # Only enables MinerU file uploads for explicitly selected cloud backends.
+  # AI extraction and sync providers have separate data handling settings.
+  allow_cloud_upload: false
   output_format: "markdown"
   extract_images: true
   extract_tables: true

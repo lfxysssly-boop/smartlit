@@ -47,6 +47,9 @@ class PromptManager:
 
     def __init__(self, template_dir: str | Path = "prompts") -> None:
         self.template_dir = Path(template_dir)
+        # Keep workspace overrides, but resolve the built-ins in a wheel too.
+        if self.template_dir in (Path("prompts"), Path("prompts/templates")) and not self.template_dir.is_dir():
+            self.template_dir = Path(__file__).resolve().parents[1] / self.template_dir
         self._templates: dict[str, dict[str, str]] = {}
         self._descriptions: dict[str, str] = {}
         self._load_templates()

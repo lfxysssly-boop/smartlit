@@ -1,92 +1,44 @@
-﻿# SmartLit — Development Guide
+# SmartLit development
 
-## Python Version Requirement
-
-**Python 3.11 is required.** The system default (Python 3.14) is incompatible with `pydantic`.
-
-All Python commands must use `py -3.11`:
+Use a virtual environment with Python 3.11 or 3.12. The following commands run
+from the repository root. On Windows use the matching Python launcher or
+activate the virtual environment first.
 
 ```bash
-py -3.11 -m pip install -r requirements.txt
-py -3.11 -m smartlit serve
-py -3.11 -m pytest tests/
+python -m pip install -e ".[dev]"
+python -m uvicorn smartlit.api:create_app --factory --host 127.0.0.1 --port 2659 --reload
 ```
 
-## Backend Development
+Hot reload requires the explicit `--reload` flag. OpenAPI is at `/docs`.
+See [local setup](deployment.md) for the difference between CLI and server
+configuration, the limits of optional API tokens and provider data handling.
 
-### Install Dependencies
+## Frontend
+
+In a separate terminal, run `npm ci` in `web/` with Node.js 22.12+.
+Run `npm run dev` for Vite with the existing `/api` and `/ws` proxies.
+For the integrated UI, run `npm run lint` then `npm run build` and restart
+the API from the repository root so it can find `web/dist`.
+
+## Verification
+
+Use a disposable checkout without real data or API keys. For the default
+parser, API aliases and packaged resources:
 
 ```bash
-py -3.11 -m pip install -r requirements.txt
+python -m pytest -q --timeout=30 tests/test_local_parsing.py tests/test_api_route_contract.py tests/test_package_resources.py tests/test_markdown_converter.py
 ```
 
-### Run Backend in Dev Mode
+CI installs `python -m pip install ".[dev]"` **without** editable mode.
+It tests the installed wheel using `python -I -m pytest --import-mode=importlib`
+and network restrictions. The synthetic PDF test uses the real local parser
+and note writer with simulated AI output. CAJ tests use generated headers,
+not real CAJ conversion. For platform flags and the exact subset see
+[the workflow](../.github/workflows/ci.yml).
 
-```bash
-py -3.11 -m smartlit serve
-```
-
-This starts the FastAPI server on `http://127.0.0.1:2659/` with:
-- API endpoints at `/api/*`
-- OpenAPI docs at `/docs`
-- WebSocket progress at `/ws/progress`
-- Static frontend served from `web/dist/`
-
-### Hot Reload
-
-FastAPI runs with auto-reload in development. Edit Python files and the server restarts automatically.
-
-## Frontend Development
-
-### Install Frontend Dependencies
-
-```bash
-cd web
-npm install
-cd ..
-```
-
-### Run Frontend Dev Server
-
-```bash
-cd web
-npm run dev
-```
-
-The Vite dev server starts on `http://localhost:5173/` with a proxy to the backend at port 2659.
-
-### Build Frontend for Production
-
-```bash
-cd web
-npm run build
-cd ..
-```
-
-Output goes to `web/dist/` and is served by FastAPI.
-
-### Tech Stack
-
-- React 19 + TypeScript
-- TailwindCSS
-- Vite (build tool)
-- 8 tab pages in `web/src/components/`
-
-## Running Tests
-
-```bash
-py -3.11 -m pytest tests/ --tb=no -q --ignore=tests/test_markdown_converter.py
-```
-
-> **Note:** `tests/test_markdown_converter.py` is excluded because it hangs indefinitely. Do not run it without a timeout.
-
-### Test File Count
-
-There are 70+ test files covering:
-- Unit tests per module (e.g., `test_db.py`, `test_classifier.py`)
-- Integration tests (`test_integration.py`, `test_e2e_scenarios.py`)
-- Phase-specific tests (`test_phase3_api.py`, `test_phase4_integration.py`)
-- API tests (`test_api.py`, `test_api_complete.py`)
+The broader suite (`python -m pytest tests/ --timeout=30`) also includes
+integrations that may need extra resources such as an embedding model.
+Its results are distinct from the CI subset.
 
 ## Project Structure
 
@@ -138,67 +90,5 @@ There are 70+ test files covering:
 ├── cleaned_output/            # Cleaned PDFs
 ├── converted_output/          # Converted files
 ├── parsed_output/             # Parsed results
-├── requirements.txt           # Python dependencies
-└── pyproject.toml             # Project metadata
-```
-
-## Key Constraints
-
-| Constraint | Detail |
-|-----------|--------|
-| **Port** | Server runs on port `2659` (hardcoded default in `config.default.yaml`) |
-| **Python version** | Must use `py -3.11` — Python 3.14 breaks pydantic |
-| **Hanging test** | `tests/test_markdown_converter.py` hangs — always `--ignore` it |
-| **Frontend build** | Must run `npm run build` in `web/` before backend serves the UI |
-| **SQLite** | Single-file database at `smartlit.db` — no external DB needed |
-| **ChromaDB** | Vector store at `chroma_db/` — created on first index build |
-| **Auth** | Optional — set `api.auth_token` in config to enable Bearer auth |
-| **API prefix** | All endpoints mirrored under `/api/` prefix for frontend compatibility |
-
-## Configuration
-
-Edit `config.default.yaml` or set environment variables. Key sections:
-
-```yaml
-api:
-  port: 2659
-  allow_origins: ["*"]
-
-ai:
-  model: gpt-4o-mini
-  api_key_env: OPENAI_API_KEY
-
-database:
-  path: smartlit.db
-
-obsidian:
-  vault_path: /path/to/vault
-
-vector_store:
-  path: chroma_db
-  enabled: true
-```
-
-## Common Workflows
-
-### Full dev cycle
-
-```bash
-# Terminal 1: Backend
-py -3.11 -m smartlit serve
-
-# Terminal 2: Frontend (with proxy)
-cd web && npm run dev
-```
-
-### Run specific test
-
-```bash
-py -3.11 -m pytest tests/test_classifier.py -v
-```
-
-### Rebuild vector index
-
-```bash
-curl -X POST http://127.0.0.1:2659/api/index/rebuild
+└── pyproject.toml             # Dependencies and packaging
 ```

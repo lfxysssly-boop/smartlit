@@ -60,7 +60,7 @@ class MarkdownConverter:
 
     def __init__(
         self,
-        backend: str = "cloud_agent",
+        backend: str = "markitdown",
         output_dir: Path | str = "parsed_output",
         # Cloud settings
         api_token: str | None = None,
@@ -82,9 +82,10 @@ class MarkdownConverter:
         preferred_backend_for_office: str = "markitdown",
         max_pages: int = 200,
         max_file_size_mb: int = 200,
-        # extract_tables is always enabled for Cloud APIs
+        allow_cloud_upload: bool = False,
     ) -> None:
         self.backend = backend
+        self.allow_cloud_upload = allow_cloud_upload
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.api_token = api_token or os.environ.get(api_token_env, "")
@@ -102,8 +103,8 @@ class MarkdownConverter:
         self.preferred_backend_for_office = preferred_backend_for_office
         self.max_pages = max_pages
         self.max_file_size_mb = max_file_size_mb
-        # Fallback chain order
-        self._fallback_chain = ["cloud_agent", "cloud_v4", "local_cli", "markitdown"]
+        # Even after opting in, fallback must never select a remote service.
+        self._fallback_chain = ["local_cli", "markitdown"]
         self._office_extensions = {".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".html", ".htm"}
 
     # ------------------------------------------------------------------
@@ -138,9 +139,13 @@ class MarkdownConverter:
 
         try:
             logger.info("Converting %s (backend=%s)", file_path.name, effective_backend)
-            result = self._dispatch_with_backend(file_path, effective_backend)
+            try:
+                result = self._dispatch_with_backend(file_path, effective_backend)
+            except Exception:
+                logger.exception("Backend %s failed for %s", effective_backend, file_path.name)
+                result = None
 
-            # Phase 3: Auto-fallback on failure
+            # Persist successful fallbacks just like primary conversions.
             if result is None and self.auto_fallback:
                 result = self._try_fallback(file_path, effective_backend)
 
@@ -157,9 +162,6 @@ class MarkdownConverter:
             return result
         except Exception:
             logger.exception("Conversion failed: %s", file_path)
-            # Phase 3: Try fallback on exception
-            if self.auto_fallback:
-                return self._try_fallback(file_path, effective_backend)
             return None
 
     # ------------------------------------------------------------------
@@ -168,20 +170,17 @@ class MarkdownConverter:
 
     def _dispatch(self, file_path: Path) -> ConversionResult | None:
         """Route to the active backend."""
-        dispatch = {
-            "cloud_agent": self._convert_cloud_agent,
-            "cloud_v4": self._convert_cloud_v4,
-            "local_cli": self._convert_local_cli,
-            "local_python": self._convert_local_python,
-            "markitdown": self._convert_markitdown,
-        }
-        handler = dispatch.get(self.backend)
-        if handler is None:
-            raise ValueError(f"Unknown backend: {self.backend}")
-        return handler(file_path)
+        return self._dispatch_with_backend(file_path, self.backend)
+
+    def _require_cloud_upload(self) -> None:
+        if self.allow_cloud_upload is not True:
+            raise PermissionError("MinerU uploads require mineru.allow_cloud_upload: true")
 
     def _dispatch_with_backend(self, file_path: Path, backend: str) -> ConversionResult | None:
-        """Route to a specific backend (for fallback support)."""
+        """Route to a specific backend (including Office overrides)."""
+        if backend in ("cloud_agent", "cloud_v4") and self.allow_cloud_upload is not True:
+            logger.warning("Skipping %s: mineru.allow_cloud_upload is not enabled", backend)
+            return None
         dispatch = {
             "cloud_agent": self._convert_cloud_agent,
             "cloud_v4": self._convert_cloud_v4,
@@ -276,6 +275,7 @@ class MarkdownConverter:
 
     def _convert_cloud_agent(self, file_path: Path) -> ConversionResult:
         """MinerU Agent API — no token, direct file upload."""
+        self._require_cloud_upload()
         import requests
 
         base_url = f"{self.api_base_url}/v1/agent"
@@ -346,6 +346,7 @@ class MarkdownConverter:
         For local files, uploads to a temporary URL via the Agent API's
         signed-URL mechanism first, then submits to v4.
         """
+        self._require_cloud_upload()
         import requests
 
         if not self.api_token:
@@ -386,6 +387,7 @@ class MarkdownConverter:
 
     def _upload_for_url(self, file_path: Path) -> str:
         """Upload a local file via Agent API and return its download URL."""
+        self._require_cloud_upload()
         import requests
 
         agent_url = f"{self.api_base_url}/v1/agent"
@@ -572,11 +574,11 @@ class MarkdownConverter:
         except ImportError:
             raise ImportError(
                 "markitdown backend requires the 'markitdown' package. "
-                "Install with: pip install markitdown"
+                "Install with: pip install 'markitdown[pdf,docx]>=0.1.10,<0.2'"
             )
 
-        mtd = MarkItDown()
-        result = mtd.convert(str(file_path))
+        mtd = MarkItDown(enable_plugins=False)
+        result = mtd.convert_local(file_path)
 
         md_content = result.text_content if hasattr(result, "text_content") else str(result)
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 
 class ScanConfig(BaseModel):
@@ -51,7 +51,8 @@ class MinerUConfig(BaseModel):
     """MinerU document parser configuration."""
 
     enabled: bool = True
-    backend: Literal["cloud_agent", "cloud_v4", "local_cli", "local_python", "markitdown"] = "cloud_agent"
+    backend: Literal["cloud_agent", "cloud_v4", "local_cli", "local_python", "markitdown"] = "markitdown"
+    allow_cloud_upload: StrictBool = False
     output_format: Literal["markdown", "json", "text"] = "markdown"
     extract_images: bool = True
     extract_tables: bool = True

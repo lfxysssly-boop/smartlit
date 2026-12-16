@@ -9,10 +9,12 @@ from smartlit.pipeline import Pipeline
 
 
 @pytest.fixture
-def config(tmp_path):
+def config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     cfg = SmartLitConfig()
     cfg.database.path = str(tmp_path / "test.db")
     cfg.scan.scan_dir = str(tmp_path / "papers")
+    cfg.obsidian.vault_path = str(tmp_path / "vault")
     return cfg
 
 

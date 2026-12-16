@@ -50,8 +50,8 @@ class PDFProcessor:
     Delegates to :class:`MarkdownConverter` for the actual conversion.
     Accepts legacy *backend* values for backward compatibility:
 
-      ``cloud_agent`` (default), ``cloud_v4``, ``local_cli``,
-      ``local_python``, ``markitdown``
+      ``cloud_agent`` (opt-in), ``cloud_v4``, ``local_cli``,
+      ``local_python``, ``markitdown`` (default)
 
     Also accepts legacy ``api_token`` parameter.
     """
@@ -60,7 +60,7 @@ class PDFProcessor:
         self,
         output_dir: Path | str = "parsed_output",
         memory_limit_mb: int = 4096,
-        backend: str = "cloud_agent",
+        backend: str = "markitdown",
         api_token: str | None = None,
         language: str = "ch",
         poll_timeout: int = 300,
@@ -78,6 +78,7 @@ class PDFProcessor:
         preferred_backend_for_office: str = "markitdown",
         max_pages: int = 200,
         max_file_size_mb: int = 200,
+        allow_cloud_upload: bool = False,
     ) -> None:
         from smartlit.markdown_converter import MarkdownConverter
 
@@ -88,6 +89,7 @@ class PDFProcessor:
 
         self._converter = MarkdownConverter(
             backend=backend,
+            allow_cloud_upload=allow_cloud_upload,
             output_dir=output_dir,
             api_token=api_token,
             api_token_env=api_token_env,

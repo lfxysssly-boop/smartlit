@@ -4,7 +4,7 @@
  */
 
 import { useState, useEffect } from "react";
-import { FolderHeart, Sladers, HelpCircle, BarChart3, RefreshCw, Layers, CheckSquare, Sparkles } from "lucide-react";
+import { FolderHeart, HelpCircle, BarChart3, RefreshCw, Layers, CheckSquare, Sparkles } from "lucide-react";
 import { useToast } from "./Toast";
 import { AcademicRecord } from "../types";
 
