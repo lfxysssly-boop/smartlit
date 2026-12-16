@@ -4,9 +4,10 @@
  */
 
 import { useEffect, useState, type FormEvent } from "react";
-import { BookOpen, Database, Download, Eye, RefreshCw, Tag } from "lucide-react";
+import { BookOpen, Database, Download, Eye } from "lucide-react";
 import { errorText, requestJson } from "../api";
 import type { AcademicRecord } from "../types";
+import RecordActions from "./RecordActions";
 
 interface Filters {
   search: string;
@@ -40,6 +41,7 @@ export default function LiteratureLibrary() {
   const [loading, setLoading] = useState(true);
   const [failure, setFailure] = useState("");
   const [selectedId, setSelectedId] = useState("");
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -54,7 +56,10 @@ export default function LiteratureLibrary() {
         if (!Array.isArray(payload.records) || !Number.isFinite(payload.total)) {
           throw new Error("后端未返回文献列表");
         }
-        if (!controller.signal.aborted) setData(payload);
+        if (controller.signal.aborted) return;
+        setData(payload);
+        const lastPage = Math.max(1, Math.ceil(payload.total / (payload.page_size || 20)));
+        if (page > lastPage) setPage(lastPage);
       })
       .catch((error) => {
         if (controller.signal.aborted) return;
@@ -63,7 +68,7 @@ export default function LiteratureLibrary() {
       })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [filters, page]);
+  }, [filters, page, revision]);
 
   function apply(event: FormEvent) {
     event.preventDefault();
@@ -71,8 +76,16 @@ export default function LiteratureLibrary() {
     setFilters({ search: draft.search.trim(), category: draft.category.trim(), year: draft.year.trim() });
   }
 
-  const records = loading ? [] : data?.records ?? [];
+  const records = data?.records ?? [];
   const selected = records.find((record) => record.file_id === selectedId) ?? records[0];
+  function categorySaved(fileId: string, category: string) {
+    setData((previous) => previous && {
+      ...previous,
+      records: previous.records.map((record) => record.file_id === fileId ? { ...record, category } : record),
+    });
+    setRevision((previous) => previous + 1);
+  }
+
   const total = data?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / (data?.page_size || 20)));
 
@@ -168,17 +181,7 @@ export default function LiteratureLibrary() {
             </dl>
             {selected.error_message && <p className="text-[#ba1a1a] mt-4 break-words">处理信息：{selected.error_message}</p>}
             {selected.abstract && <p className="mt-4 whitespace-pre-line">{selected.abstract}</p>}
-            <div className="border-t border-[#ebefeb] mt-4 pt-3 space-y-2">
-              <div className="flex flex-wrap gap-2">
-                <button type="button" className={button + " flex items-center gap-1"} disabled>
-                  <Tag className="size-3.5" /> 重分类
-                </button>
-                <button type="button" className={button + " flex items-center gap-1"} disabled>
-                  <RefreshCw className="size-3.5" /> 手动同步到 Obsidian
-                </button>
-              </div>
-              <p className="text-xs text-[#727974]">后端尚不支持在这里重分类或手动重写笔记。处理完成时，笔记会按后端设置保存到本地 Obsidian 仓库。</p>
-            </div>
+            <RecordActions key={selected.file_id} record={selected} busy={loading} onCategorySaved={categorySaved} />
           </> : <div className="p-8 text-center text-[#727974]">
             <Eye className="size-8 mx-auto mb-2" />
             <p>未选择文献</p>

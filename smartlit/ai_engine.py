@@ -9,9 +9,9 @@ from typing import Any
 
 from prompts.extraction_schemas import ExtractedKnowledge
 from smartlit.cache import AICache
+from smartlit.llm_utils import local_model_name, local_openai_base, openai_local_client
 from smartlit.prompt_manager import PromptManager
 from smartlit.utils.logger import setup_logger
-from smartlit.utils.validators import validate_citation_format
 
 logger = setup_logger("smartlit.ai_engine")
 
@@ -232,13 +232,13 @@ class AIEngine:
                 cached = self.cache.get(file_id, self.model, prompt_hash, granularity)
                 if cached is not None:
                     logger.info(f"Cache hit for file_id={file_id}")
-                    return ExtractedKnowledge(**cached)
+                    result = ExtractedKnowledge(**cached)
+                    return self._ground_identifiers(result, content, source_citations)
 
             raw = self._call_llm(system_msg, user_msg)
             result = raw if isinstance(raw, ExtractedKnowledge) else ExtractedKnowledge(**raw)
 
-            if source_citations and result:
-                self._validate_citations(result, source_citations)
+            result = self._ground_identifiers(result, content, source_citations)
 
             # --- cache store ---
             if self.cache and file_id and result is not None:
@@ -317,6 +317,19 @@ class AIEngine:
                 "Install them with:  pip install litellm instructor"
             )
 
+        base = local_openai_base(self.api_base)
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        if base:
+            with openai_local_client(base, self.api_key_env, self.timeout_seconds) as local:
+                client = instructor.from_openai(local, mode=instructor.Mode.JSON_SCHEMA)
+                return client.chat.completions.create(
+                    model=local_model_name(self.model), messages=messages,
+                    max_retries=self.max_retries, temperature=self.temperature,
+                    response_model=ExtractedKnowledge,
+                )
         api_key = os.environ.get(self.api_key_env)
         if not api_key:
             raise EnvironmentError(
@@ -331,10 +344,8 @@ class AIEngine:
             "max_retries": self.max_retries,
             "temperature": self.temperature,
             "timeout": self.timeout_seconds,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
+            "messages": messages,
+            "api_key": api_key,
             "response_model": ExtractedKnowledge,
         }
 
@@ -344,12 +355,32 @@ class AIEngine:
         result: ExtractedKnowledge = client.chat.completions.create(**kwargs)
         return result
 
-    def _validate_citations(self, result: ExtractedKnowledge, source_citations: list[str]):
-        """Validate that AI output citations exist in source."""
+    @staticmethod
+    def _ground_identifiers(
+        result: ExtractedKnowledge, text: str, source_citations: list[str] | None,
+    ) -> ExtractedKnowledge:
+        """Do not persist identifiers the model invented; numbers are not proof of support."""
+        if result.doi:
+            stated = (
+                result.doi.casefold().strip()
+                .removeprefix("https://doi.org/").removeprefix("doi:").strip()
+            )
+            present = {
+                match.casefold().rstrip(".,;:")
+                for match in re.findall(r"\b10\.\d{4,9}/[^\s<>\[\]\"()]+", text)
+            }
+            if stated not in present:
+                logger.warning("The model supplied a DOI not present in the text; ignoring it.")
+                result.doi = None
+            else:
+                result.doi = stated
+        allowed = set(
+            source_citations if source_citations is not None
+            else re.findall(r"\[([0-9]{1,9})\]", text)
+        )
         for finding in result.key_findings:
-            for cite_num in finding.citations:
-                if str(cite_num) not in source_citations:
-                    logger.warning(f"Citation validation warning: AI cited [{cite_num}] not found in source")
+            finding.citations = [n for n in finding.citations if str(n) in allowed]
+        return result
 
     @staticmethod
     def get_prompt_hash(prompt: str) -> str:

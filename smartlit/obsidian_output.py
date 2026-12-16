@@ -1,8 +1,12 @@
 """Enhanced Obsidian output with Dataview, Jinja2, Zotero links, update support."""
 from __future__ import annotations
 
+import codecs
 import json
+import os
 import re
+import stat
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -134,6 +138,82 @@ class ObsidianWriter:
                 # Atomically reserve a separate note for concurrent, same-title imports.
                 note_path = self.output_dir / f"{filename} ({counter}).md"
                 counter += 1
+
+    def refresh_category(self, note_path: Path, category: str) -> bool:
+        """Update the existing note's category, preserving all other bytes."""
+        requested = Path(note_path).expanduser()
+        with self._update_lock:
+            if requested.is_symlink():
+                raise ValueError("The linked note is not a regular note in this vault")
+            target = requested.resolve(strict=True)
+            if (target.suffix.lower() != ".md" or not target.is_file()
+                    or not target.is_relative_to(self.output_dir.resolve())):
+                raise ValueError("The linked note is not a regular note in this vault")
+            original = target.read_bytes()
+            bom = codecs.BOM_UTF8 if original.startswith(codecs.BOM_UTF8) else b""
+            revised = bom + self._replace_note_category(
+                original.decode("utf-8-sig"), category,
+            ).encode("utf-8")
+            if revised == original:
+                return False
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=target.parent, prefix=".smartlit-", suffix=".tmp", delete=False,
+                ) as file:
+                    temporary = Path(file.name)
+                    file.write(revised)
+                    file.flush()
+                    os.fsync(file.fileno())
+                temporary.chmod(stat.S_IMODE(target.stat().st_mode))
+                if target.read_bytes() != original:
+                    raise ValueError("The note changed while it was being updated")
+                os.replace(temporary, target)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            return True
+
+    @staticmethod
+    def _replace_note_category(text: str, category: str) -> str:
+        lines = text.splitlines(keepends=True)
+        if not lines or lines[0].rstrip("\r\n") != "---":
+            raise ValueError("The existing note has no YAML metadata to update")
+        end = next(
+            (i for i, line in enumerate(lines[1:], start=1) if line.rstrip("\r\n") in {"---", "..."}),
+            None,
+        )
+        if end is None:
+            raise ValueError("The existing note's YAML metadata is incomplete")
+        header = "".join(lines[1:end])
+        try:
+            mapping = yaml.compose(header, Loader=yaml.SafeLoader)
+        except yaml.YAMLError as exc:
+            raise ValueError("The existing note's YAML metadata is not valid") from exc
+        if mapping is not None and (not isinstance(mapping, yaml.MappingNode) or mapping.flow_style):
+            raise ValueError("The existing note needs block-style YAML metadata")
+        matching = [
+            (key, value) for key, value in (mapping.value if mapping else [])
+            if isinstance(key, yaml.ScalarNode) and key.value == "category"
+        ]
+        if len(matching) > 1:
+            raise ValueError("The existing note has multiple category fields")
+        encoded = json.dumps(category, ensure_ascii=False)
+        if matching:
+            key, value = matching[0]
+            first, last = value.start_mark.index, value.end_mark.index
+            if (not isinstance(value, yaml.ScalarNode)
+                    or value.start_mark.line != key.end_mark.line
+                    or value.start_mark.line != value.end_mark.line
+                    or first <= key.end_mark.index):
+                raise ValueError("The existing category is not an editable one-line value")
+            if header[first - 1] == ":":
+                encoded = " " + encoded
+            header = header[:first] + encoded + header[last:]
+        else:
+            newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
+            header += f"category: {encoded}{newline}"
+        return lines[0] + header + "".join(lines[end:])
 
     @staticmethod
     def _is_same_source(note_path: Path, source_path: Path | None) -> bool:

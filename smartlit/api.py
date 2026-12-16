@@ -7,8 +7,9 @@ import json
 import threading
 import time
 from collections import defaultdict
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from smartlit.config import SmartLitConfig
 from smartlit.db import Database
@@ -28,7 +29,7 @@ try:
     from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
     from fastapi.staticfiles import StaticFiles
     from fastapi.routing import APIRoute
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, Field, field_validator
     _DEPS_AVAILABLE = True
 except ImportError:
     _DEPS_AVAILABLE = False
@@ -71,7 +72,21 @@ def create_app(
     _require_deps()
     config = config or SmartLitConfig()
 
+    scheduler_holder: dict[str, Any] = {"scheduler": None}
+    scheduler_lock = threading.Lock()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        scheduler = scheduler_holder["scheduler"]
+        if scheduler is not None:
+            await asyncio.to_thread(scheduler.stop)
+        watcher = watcher_holder["watcher"]
+        if watcher is not None:
+            await asyncio.to_thread(watcher.stop)
+
     app = FastAPI(
+        lifespan=lifespan,
         title="SmartLit API",
         description="Academic literature processing API with batch processing, "
                     "real-time progress (WebSocket), and export capabilities.",
@@ -89,6 +104,7 @@ def create_app(
 
     _pipeline = pipeline
     _pipeline_lock = threading.Lock()
+    _record_action_lock = threading.Lock()
     watcher_holder: dict[str, Any] = {"watcher": None}
     limiter = RateLimiter(max_requests=rate_limit, window_seconds=rate_window)
     security = HTTPBearer(auto_error=False)
@@ -261,26 +277,40 @@ def create_app(
         file_path = _resolve_document_path(req.file_path)
         stats = _get_pipeline().run(resume=req.resume, paths=[file_path])
         _invalidate_stats_cache()
-        return ProcessResponse(status="failed" if stats["failed"] else "submitted", stats=stats)
+        status = "stopped" if stats["stopped"] else ("failed" if stats["failed"] else "submitted")
+        return ProcessResponse(status=status, stats=stats)
 
     @app.post("/process/batch", response_model=BatchProcessResponse,
               dependencies=[Depends(_check_auth)])
     def process_batch(req: BatchProcessRequest):
         """Process only the listed files, with individual outcomes."""
         statuses = {403: "access_denied", 404: "not_found", 415: "unsupported"}
-        results = []
+        results: list[dict[str, Any]] = []
+        slots: dict[Path, int] = {}
         for raw in req.file_paths:
             try:
                 file_path = _resolve_document_path(raw)
             except HTTPException as exc:
                 results.append({"file_path": raw, "status": statuses[exc.status_code]})
                 continue
-            stats = _get_pipeline().run(resume=req.resume, paths=[file_path])
-            status = "failed" if stats["failed"] else "submitted"
-            results.append({"file_path": raw, "status": status, "stats": stats})
+            if file_path in slots:
+                results.append({
+                    "file_path": raw, "status": "submitted",
+                    "stats": {"scanned": 1, "processed": 0, "failed": 0, "skipped_duplicates": 1},
+                })
+                continue
+            slots[file_path] = len(results)
+            results.append({"file_path": raw})
+        stopped = False
+        if slots:
+            outcomes: dict[Path, dict[str, Any]] = {}
+            stats = _get_pipeline().run(resume=req.resume, paths=list(slots), file_results=outcomes)
+            stopped = stats["stopped"]
+            for file_path, slot in slots.items():
+                results[slot].update(outcomes[file_path])
         _invalidate_stats_cache()
         return BatchProcessResponse(
-            status="completed",
+            status="stopped" if stopped else "completed",
             submitted=len(req.file_paths),
             results=results,
         )
@@ -462,78 +492,224 @@ def create_app(
 
     # --- Records classify/sync ---
 
+    class ManualClassification(BaseModel):
+        category: str
+
+        @field_validator("category")
+        @classmethod
+        def validate_category(cls, value: str) -> str:
+            category = value.strip()
+            if not 1 <= len(category) <= 128 or not category.isprintable():
+                raise ValueError("Category must contain 1–128 printable characters")
+            return category
+
     @app.post("/records/{file_id}/classify", dependencies=[Depends(_check_auth)])
-    def classify_record(file_id: str, force: bool = False):
-        """Classify a single record."""
-        file_id = _sanitize_str(file_id, 64)
+    def classify_record(file_id: str, force: bool = False, body: ManualClassification | None = None):
+        """Save a manual category, or apply the on-device classifier without a body."""
         from smartlit.classifier import DocumentClassifier
-        db = Database(config.database.path)
-        record = db.get_record(file_id)
-        if not record:
-            raise HTTPException(status_code=404, detail="Record not found")
-        classifier = DocumentClassifier(config=config.classifier)
-        result = classifier.classify(record, force=force)
-        if result.method != "skipped":
-            record.category = result.category
-            db.update_status(file_id, record.status, category=result.category)
-        db.close()
-        return {"success": True, "data": {"category": result.category, "method": result.method, "confidence": result.confidence}}
+
+        with _record_action_lock:
+            db = Database(config.database.path)
+            try:
+                record = db.get_record(file_id)
+                if record is None:
+                    raise HTTPException(status_code=404, detail="Record not found")
+                if record.status != ProcessingStatus.COMPLETED:
+                    raise HTTPException(status_code=409, detail="Only completed records can be classified")
+                if body is not None:
+                    category, method, confidence = body.category, "manual", None
+                elif record.category and not force:
+                    return {"success": True, "data": {
+                        "file_id": file_id, "category": record.category, "method": "skipped",
+                        "confidence": record.classification_confidence, "index_updated": None,
+                    }}
+                else:
+                    classifier = DocumentClassifier(
+                        config=config.classifier.model_copy(update={"use_llm": False}),
+                    )
+                    result = classifier.classify(
+                        title=record.title, authors=record.authors, year=record.year,
+                        file_path=record.original_path, keywords=record.research_tags,
+                    )
+                    if result.method == "disabled":
+                        raise HTTPException(status_code=409, detail="Automatic classification is disabled")
+                    category, method, confidence = result.category, result.method, result.confidence
+                if not db.set_classification(file_id, category, method, confidence):
+                    raise HTTPException(status_code=409, detail="Record status changed before classification")
+                record.category = category
+            finally:
+                db.close()
+
+            index_updated = None
+            if config.vector_store.enabled:
+                store = VectorStore(
+                    store_path=config.vector_store.path,
+                    collection_name=config.vector_store.collection,
+                )
+                try:
+                    index_updated = store.index_record(record) > 0
+                except Exception:
+                    index_updated = False
+                    logger.warning("Category was saved but local indexing could not be refreshed", exc_info=True)
+                finally:
+                    store.close()
+            _invalidate_stats_cache()
+        return {"success": True, "data": {
+            "file_id": file_id, "category": category, "method": method,
+            "confidence": confidence, "index_updated": index_updated,
+        }}
 
     @app.post("/records/{file_id}/sync", dependencies=[Depends(_check_auth)])
     def sync_record(file_id: str):
-        """Sync a single record to Obsidian."""
-        file_id = _sanitize_str(file_id, 64)
-        from smartlit.obsidian_output import ObsidianWriter
-        db = Database(config.database.path)
-        record = db.get_record(file_id)
-        if not record:
-            raise HTTPException(status_code=404, detail="Record not found")
-        writer = ObsidianWriter(vault_path=config.obsidian.vault_path, output_folder=config.obsidian.output_folder)
-        result = writer.write_note(record)
-        db.close()
-        return {"success": True, "data": {"synced": True, "path": str(result)}}
+        """Refresh the linked local Obsidian note without regenerating its prose."""
+        with _record_action_lock:
+            db = Database(config.database.path)
+            try:
+                record = db.get_record(file_id)
+            finally:
+                db.close()
+            if record is None:
+                raise HTTPException(status_code=404, detail="Record not found")
+            if record.status != ProcessingStatus.COMPLETED or not record.obsidian_note_path:
+                raise HTTPException(status_code=409, detail="No existing note for this completed record")
+            if not record.category:
+                raise HTTPException(status_code=409, detail="Save a category before updating its note")
+            try:
+                updated = _get_pipeline().obsidian_writer.refresh_category(
+                    record.obsidian_note_path, record.category,
+                )
+            except FileNotFoundError:
+                raise HTTPException(status_code=409, detail="The linked Obsidian note is missing")
+            except UnicodeError:
+                raise HTTPException(status_code=409, detail="The linked note is not UTF-8")
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            except OSError:
+                logger.warning("Cannot modify the linked Obsidian note", exc_info=True)
+                raise HTTPException(status_code=409, detail="Cannot write the linked Obsidian note")
+        return {"success": True, "data": {"file_id": file_id, "synced": True, "changed": updated}}
 
     # --- Sync endpoints ---
 
-    @app.get("/sync/status")
+    class SyncTestRequest(BaseModel):
+        target: Literal["notion", "feishu", "webhook", "obsidian"]
+        send_webhook_ping: bool = False
+
+    class ExternalSyncRequest(BaseModel):
+        target: Literal["notion", "feishu", "webhook"]
+        confirm_metadata_send: Literal[True]
+
+    def _sync_manager():
+        from smartlit.sync import SyncManager
+        return SyncManager(config)
+
+    def _vault_available() -> bool:
+        return Path(config.obsidian.vault_path).expanduser().is_dir()
+
+    @app.get("/sync/status", dependencies=[Depends(_check_auth)])
     def sync_status():
-        """Get sync service status."""
-        return {"notion": {"enabled": False, "status": "not_configured"}, "webhook": {"enabled": False, "status": "not_configured"}, "feishu": {"enabled": False, "status": "not_configured"}}
+        """Report local setup only; do not expose credentials or ping providers."""
+        raw = _sync_manager().get_status()
+        return {
+            **{
+                name: {
+                    "enabled": bool(raw.get(name, {}).get("enabled")),
+                    "configured": bool(raw.get(name, {}).get("configured")),
+                }
+                for name in ("notion", "feishu", "webhook")
+            },
+            "obsidian": {"enabled": True, "configured": _vault_available()},
+        }
 
     @app.post("/sync/test", dependencies=[Depends(_check_auth)])
-    def sync_test():
-        """Test sync connection."""
-        return {"success": True, "data": {"connected": False, "message": "No sync service configured"}}
+    def sync_test(request: SyncTestRequest | None = None):
+        """Check just the selected target; never include literature data."""
+        if request is None:
+            return {"success": True, "data": {"ok": False, "connected": False, "message": "Select a target"}}
+        if request.send_webhook_ping and request.target != "webhook":
+            raise HTTPException(status_code=422, detail="A test event is only available for Webhook")
+        if request.target == "obsidian":
+            ok = _vault_available()
+            return {"success": True, "data": {"ok": ok, "check": "local_path"}}
+        results = _sync_manager().test_connections(
+            [request.target], send_webhook_ping=request.send_webhook_ping
+        )
+        ok = bool(results.get(request.target, {}).get("ok"))
+        check = "configuration" if request.target == "webhook" and not request.send_webhook_ping else "connection"
+        return {"success": True, "data": {"ok": ok, "check": check}}
+
+    @app.post("/sync/records/{file_id}", dependencies=[Depends(_check_auth)])
+    def sync_record_to_target(file_id: str, request: ExternalSyncRequest):
+        """Send metadata from a completed record to one explicitly selected target."""
+        with closing(Database(config.database.path)) as db:
+            record = db.get_record(file_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Record not found")
+        if record.status != ProcessingStatus.COMPLETED:
+            raise HTTPException(status_code=409, detail="Only completed records can be sent")
+        manager = _sync_manager()
+        info = manager.get_status().get(request.target, {})
+        if not info.get("enabled") or not info.get("configured"):
+            raise HTTPException(status_code=409, detail="Target is not configured")
+        results = manager.sync_record(record, targets=[request.target])
+        if not results.get(request.target):
+            raise HTTPException(status_code=502, detail="The selected target did not confirm the update")
+        return {"success": True, "data": {"target": request.target, "synced": True}}
 
     # --- Scheduler ---
 
-    @app.get("/scheduler/status")
+    @app.get("/scheduler/status", dependencies=[Depends(_check_auth)])
     def scheduler_status():
-        """Get scheduler status."""
-        return {"enabled": False, "running": False, "max_consecutive_errors": 3, "jobs": []}
+        scheduler = scheduler_holder["scheduler"]
+        return {
+            "enabled": config.scheduler.enabled,
+            "max_consecutive_errors": config.scheduler.max_consecutive_errors,
+            **(scheduler.status() if scheduler is not None else {"running": False, "paused": False, "total_runs": 0}),
+        }
 
     @app.post("/scheduler/start", dependencies=[Depends(_check_auth)])
     def scheduler_start():
-        """Start the scheduled scan job."""
-        try:
-            from smartlit.scheduler import Scheduler
-        except ImportError:
-            raise HTTPException(status_code=500, detail="APScheduler not installed")
-        if config.scheduler.enabled:
-            scheduler = Scheduler(config=config, pipeline=_get_pipeline())
-            scheduler.start()
-            return {"success": True, "data": {"status": "started"}}
-        return {"success": True, "data": {"status": "disabled", "message": "Scheduler is disabled in config"}}
+        from smartlit.scheduler import ScanScheduler
+
+        with scheduler_lock:
+            if scheduler_holder["scheduler"] is not None:
+                return {"success": True, "data": {"status": "already_running"}}
+            if not config.scheduler.enabled:
+                return {"success": True, "data": {"status": "disabled"}}
+
+            def scan_now():
+                try:
+                    return _get_pipeline().run()
+                finally:
+                    _invalidate_stats_cache()
+
+            scheduler = ScanScheduler(config=config.scheduler, scan_fn=scan_now)
+            if not scheduler.start():
+                raise HTTPException(status_code=503, detail="Scheduler did not start")
+            scheduler_holder["scheduler"] = scheduler
+        return {"success": True, "data": {"status": "started"}}
+
+    @app.post("/scheduler/stop", dependencies=[Depends(_check_auth)])
+    def scheduler_stop():
+        with scheduler_lock:
+            scheduler = scheduler_holder["scheduler"]
+            if scheduler is None:
+                return {"success": True, "data": {"status": "not_running"}}
+            scheduler.stop()
+            scheduler_holder["scheduler"] = None
+        return {"success": True, "data": {"status": "stopped"}}
 
     # --- Pipeline control ---
 
+    def _pipeline_action(action: str):
+        status = _get_pipeline().request_control(action)
+        if status is None:
+            raise HTTPException(status_code=409, detail=f"Pipeline cannot {action} in its current state")
+        return {"success": True, "data": status}
+
     @app.post("/pipeline/pause", dependencies=[Depends(_check_auth)])
     def pipeline_pause():
-        pipe = _get_pipeline()
-        if hasattr(pipe, "pause"):
-            pipe.pause()
-            return {"success": True, "data": {"status": "paused"}}
-        return {"status": "no_controller"}
+        return _pipeline_action("pause")
 
     @app.post("/pipeline/run", dependencies=[Depends(_check_auth)])
     def pipeline_run(resume: bool = False, retry_failed: bool = False):
@@ -548,37 +724,15 @@ def create_app(
 
     @app.post("/pipeline/resume", dependencies=[Depends(_check_auth)])
     def pipeline_resume():
-        pipe = _get_pipeline()
-        if hasattr(pipe, "resume"):
-            pipe.resume()
-            return {"success": True, "data": {"status": "resumed"}}
-        return {"success": True}
+        return _pipeline_action("resume")
 
     @app.post("/pipeline/stop", dependencies=[Depends(_check_auth)])
     def pipeline_stop():
-        pipe = _get_pipeline()
-        if hasattr(pipe, "stop"):
-            pipe.stop()
-            return {"success": True, "data": {"status": "stopped"}}
-        return {"success": True}
+        return _pipeline_action("stop")
 
     @app.get("/pipeline/status")
     def pipeline_status():
-        pipe = _get_pipeline()
-        progress = dict(pipe.progress)
-        pending = max(0, progress["total"] - progress["completed"] - progress["failed"])
-        state = "idle"
-        if pipe.is_running:
-            state = pipe.controller.state.value if pipe.controller else "running"
-        return {"success": True, "data": {
-            "state": state,
-            "current_file": progress.get("current_file") if pipe.is_running else None,
-            "progress": {
-                "total": progress["total"], "completed": progress["completed"],
-                "failed": progress["failed"], "pending": pending,
-                "current_stage": progress.get("current_stage") or "idle",
-            },
-        }}
+        return {"success": True, "data": _get_pipeline().get_status()}
 
     # --- Classification ---
 

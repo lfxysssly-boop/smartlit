@@ -1,13 +1,10 @@
-"""Notion database sync for SmartLit (Phase 4 T4.4).
-
-Syncs literature records to a Notion database using the Notion API (requests).
-Handles field mapping, rate limiting, and error recovery.
-"""
+"""Explicit literature-record synchronization to a Notion database."""
 from __future__ import annotations
 
 import os
 import time
-from typing import Any, Optional
+from typing import Any
+from urllib.parse import quote
 
 import requests
 
@@ -16,24 +13,23 @@ from smartlit.models import LiteratureRecord
 from smartlit.utils.logger import setup_logger
 
 logger = setup_logger("smartlit.sync.notion")
-
-# Notion API limits: 3 requests/second
-_RATE_LIMIT_DELAY = 0.35  # seconds between requests
+_RATE_LIMIT_DELAY = 0.35
 
 
 class NotionSync:
-    """Sync records to a Notion database.
-
-    Uses Notion API v2022-06-28 with plain requests (no SDK dependency).
-    """
+    """Legacy database adapter (Notion API 2022-06-28, single data source)."""
 
     API_BASE = "https://api.notion.com/v1"
     API_VERSION = "2022-06-28"
 
     def __init__(self, config: NotionSyncConfig) -> None:
         self.config = config
-        self._token: str | None = config.api_token or os.environ.get(config.api_token_env)
+        self._token = config.api_token or os.environ.get(config.api_token_env)
         self._last_request_time = 0.0
+
+    @property
+    def configured(self) -> bool:
+        return bool((self._token or "").strip() and (self.config.database_id or "").strip())
 
     def _get_headers(self) -> dict[str, str]:
         return {
@@ -43,169 +39,107 @@ class NotionSync:
         }
 
     def _rate_limit(self) -> None:
-        """Enforce rate limiting between API calls."""
-        elapsed = time.time() - self._last_request_time
-        if elapsed < _RATE_LIMIT_DELAY:
-            time.sleep(_RATE_LIMIT_DELAY - elapsed)
-        self._last_request_time = time.time()
+        delay = _RATE_LIMIT_DELAY - (time.monotonic() - self._last_request_time)
+        if delay > 0:
+            time.sleep(delay)
+        self._last_request_time = time.monotonic()
 
-    def sync(
-        self,
-        record: LiteratureRecord,
-        extracted_data: dict[str, Any] | None = None,
-    ) -> bool:
-        """Sync a record to the Notion database.
+    @property
+    def _database_url(self) -> str:
+        return f"{self.API_BASE}/databases/{quote(self.config.database_id or '', safe='')}"
 
-        Creates or updates a page in the configured database.
+    def _request(self, method: str, url: str, **kwargs: Any) -> dict:
+        self._rate_limit()
+        response = getattr(requests, method)(
+            url, headers=self._get_headers(), timeout=15, allow_redirects=False, **kwargs,
+        )
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"Notion returned HTTP {response.status_code}")
+        data = response.json()
+        if not isinstance(data, dict) or data.get("object") == "error":
+            raise ValueError("Unexpected Notion response")
+        return data
 
-        Args:
-            record: Literature record to sync
-            extracted_data: Optional AI-extracted data
-
-        Returns:
-            True if synced successfully, False otherwise
-        """
-        if not self._token:
-            logger.warning("Notion API token not configured")
+    def sync(self, record: LiteratureRecord, extracted_data: dict[str, Any] | None = None) -> bool:
+        """Create only after a successful empty lookup; otherwise update one match."""
+        if not self.configured:
+            logger.warning("Notion requires an API token and database ID")
             return False
-
-        if not self.config.database_id:
-            logger.warning("Notion database_id not configured")
+        try:
+            properties = self._build_properties(record, extracted_data)
+            existing = self._find_existing(record.file_id)
+            if existing is None:
+                result = self._request("post", f"{self.API_BASE}/pages", json={
+                    "parent": {"database_id": self.config.database_id}, "properties": properties,
+                })
+            else:
+                result = self._request(
+                    "patch", f"{self.API_BASE}/pages/{quote(existing, safe='')}",
+                    json={"properties": properties},
+                )
+            return isinstance(result.get("id"), str) and bool(result["id"])
+        except (requests.RequestException, TypeError, ValueError) as exc:
+            # Provider URLs, headers and bodies may contain private data.
+            logger.warning("Notion did not confirm sync (%s)", type(exc).__name__)
             return False
-
-        properties = self._build_properties(record, extracted_data)
-
-        # Search for existing page by file_id
-        existing_id = self._find_existing(record.file_id)
-
-        if existing_id:
-            return self._update_page(existing_id, properties)
-        else:
-            return self._create_page(properties, record.file_id)
 
     def test_connection(self) -> dict[str, Any]:
-        """Test Notion API connectivity."""
-        if not self._token:
-            return {"ok": False, "error": "API token not set"}
-
+        """Check database read access, not whether write permissions are granted."""
+        scope = "database_read"
+        if not self.configured:
+            return {"ok": False, "scope": scope, "error": "Notion requires an API token and database ID"}
         try:
-            self._rate_limit()
-            resp = requests.get(
-                f"{self.API_BASE}/databases/{self.config.database_id}",
-                headers=self._get_headers(),
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                return {"ok": True, "database_title": data.get("title", [{}])[0].get("plain_text", "")}
-            return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
+            data = self._request("get", self._database_url)
+            title = data.get("title")
+            if not isinstance(title, list):
+                return {"ok": False, "scope": scope, "error": "Invalid Notion database response"}
+            text = "".join(str(part.get("plain_text", "")) for part in title if isinstance(part, dict))
+            return {"ok": True, "scope": scope, "database_title": text}
+        except (requests.RequestException, TypeError, ValueError):
+            return {"ok": False, "scope": scope, "error": "Notion database read failed"}
 
     def _build_properties(
-        self,
-        record: LiteratureRecord,
-        extracted_data: dict[str, Any] | None,
+        self, record: LiteratureRecord, extracted_data: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        """Map LiteratureRecord to Notion page properties."""
-        props: dict[str, Any] = {}
+        def text(value: str) -> dict:
+            return {"rich_text": [{"text": {"content": value[:2000]}}]}
+
         fields = self.config.sync_fields
-
-        if "title" in fields and record.title:
-            props["Title"] = {"title": [{"text": {"content": record.title}}]}
-
+        props: dict[str, Any] = {}
+        if "title" in fields:
+            props["Title"] = {"title": [{"text": {"content": (record.title or "Untitled")[:2000]}}]}
         if "authors" in fields and record.authors:
-            props["Authors"] = {"rich_text": [{"text": {"content": ", ".join(record.authors)}}]}
-
-        if "year" in fields and record.year:
+            props["Authors"] = text(", ".join(record.authors))
+        if "year" in fields and record.year is not None:
             props["Year"] = {"number": record.year}
-
         if "doi" in fields and record.doi:
-            props["DOI"] = {"rich_text": [{"text": {"content": record.doi}}]}
-
+            props["DOI"] = text(record.doi)
         if "category" in fields and record.category:
             props["Category"] = {"select": {"name": record.category}}
-
-        if "abstract" in fields and extracted_data and extracted_data.get("abstract_zh"):
-            props["Abstract"] = {"rich_text": [{"text": {"content": extracted_data["abstract_zh"][:2000]}}]}
-
-        if "research_tags" in fields and hasattr(record, 'research_tags') and record.research_tags:
-            props["Research Tags"] = {
-                "multi_select": [{"name": tag} for tag in record.research_tags[:10]]
-            }
-
-        if "quality_score" in fields and hasattr(record, 'quality_score') and record.quality_score is not None:
+        abstract = (extracted_data or {}).get("abstract_zh")
+        if "abstract" in fields and isinstance(abstract, str) and abstract:
+            props["Abstract"] = text(abstract)
+        if "research_tags" in fields and record.research_tags:
+            props["Research Tags"] = {"multi_select": [{"name": tag} for tag in record.research_tags[:10]]}
+        if "quality_score" in fields and record.quality_score is not None:
             props["Quality Score"] = {"number": record.quality_score}
-
-        if "needs_review" in fields and hasattr(record, 'needs_review'):
-            props["Needs Review"] = {"checkbox": bool(record.needs_review)}
-
-        # Always add file_id as a hidden property for dedup
-        props["file_id"] = {"rich_text": [{"text": {"content": record.file_id}}]}
-
+        if "needs_review" in fields:
+            props["Needs Review"] = {"checkbox": record.needs_review}
+        props["file_id"] = text(record.file_id)
         return props
 
     def _find_existing(self, file_id: str) -> str | None:
-        """Search for an existing Notion page by file_id."""
-        try:
-            self._rate_limit()
-            resp = requests.post(
-                f"{self.API_BASE}/databases/{self.config.database_id}/query",
-                headers=self._get_headers(),
-                json={
-                    "filter": {
-                        "property": "file_id",
-                        "rich_text": {"equals": file_id},
-                    }
-                },
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                results = resp.json().get("results", [])
-                if results:
-                    return results[0]["id"]
+        data = self._request("post", f"{self._database_url}/query", json={
+            "filter": {"property": "file_id", "rich_text": {"equals": file_id}},
+            "page_size": 2,
+        })
+        results = data.get("results")
+        if not isinstance(results, list) or data.get("has_more") or len(results) > 1:
+            raise ValueError("Invalid or ambiguous Notion lookup")
+        if not results:
             return None
-        except Exception as e:
-            logger.warning("Notion search failed: %s", e)
-            return None
-
-    def _create_page(self, properties: dict[str, Any], file_id: str) -> bool:
-        """Create a new Notion page."""
-        try:
-            self._rate_limit()
-            resp = requests.post(
-                f"{self.API_BASE}/pages",
-                headers=self._get_headers(),
-                json={
-                    "parent": {"database_id": self.config.database_id},
-                    "properties": properties,
-                },
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                logger.info("Created Notion page for %s", file_id)
-                return True
-            logger.warning("Notion create failed: HTTP %d - %s", resp.status_code, resp.text[:200])
-            return False
-        except Exception as e:
-            logger.error("Notion create error: %s", e)
-            return False
-
-    def _update_page(self, page_id: str, properties: dict[str, Any]) -> bool:
-        """Update an existing Notion page."""
-        try:
-            self._rate_limit()
-            resp = requests.patch(
-                f"{self.API_BASE}/pages/{page_id}",
-                headers=self._get_headers(),
-                json={"properties": properties},
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                logger.info("Updated Notion page %s", page_id)
-                return True
-            logger.warning("Notion update failed: HTTP %d - %s", resp.status_code, resp.text[:200])
-            return False
-        except Exception as e:
-            logger.error("Notion update error: %s", e)
-            return False
+        row = results[0]
+        if (not isinstance(row, dict) or row.get("object", "page") != "page"
+                or not isinstance(row.get("id"), str) or not row["id"]):
+            raise ValueError("Notion lookup did not return a page ID")
+        return row["id"]

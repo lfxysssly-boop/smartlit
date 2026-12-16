@@ -14,6 +14,7 @@ from smartlit.importers import (
     ImportedRecord,
     get_importer,
     import_file,
+    reference_text_encoding,
 )
 from smartlit.utils.logger import setup_logger
 
@@ -372,7 +373,7 @@ class ImportHub:
             return None
 
         try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            with file_path.open(encoding=reference_text_encoding(file_path), errors="replace") as f:
                 head = f.read(512)
         except Exception:
             return None
@@ -391,16 +392,16 @@ class ImportHub:
         if head_stripped.startswith("<?xml") or head_stripped.startswith("<mods") or head_stripped.startswith("<records"):
             return "xml"
 
+        # ENW (EndNote): favor explicit tags over a comma heuristic.
+        if head_stripped.startswith(("%0", "%A")):
+            return "enw"
+
         # CSV: detect comma or tab separation
         first_line = head_stripped.split("\n")[0] if "\n" in head_stripped else head_stripped[:200]
         comma_count = first_line.count(",")
         tab_count = first_line.count("\t")
         if comma_count >= 3 or tab_count >= 3:
             return "csv"
-
-        # ENW (EndNote): starts with "%0" or "%A"
-        if head_stripped.startswith("%0") or head_stripped.startswith("%A"):
-            return "enw"
 
         return None
 

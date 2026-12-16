@@ -191,6 +191,20 @@ class Database:
             )
         self._conn.commit()
 
+    def set_classification(
+        self, file_id: str, category: str, method: str, confidence: float | None,
+    ) -> bool:
+        """Update classification only, leaving note links and status untouched."""
+        cursor = self._conn.execute(
+            """UPDATE records SET category = ?, classification_method = ?,
+                      classification_confidence = ?, updated_at = ?
+               WHERE file_id = ? AND status = ?""",
+            (category, method, confidence, datetime.now().isoformat(),
+             file_id, ProcessingStatus.COMPLETED.value),
+        )
+        self._conn.commit()
+        return cursor.rowcount > 0
+
     def exists_by_hash(self, file_hash: str) -> bool:
         """Check whether a record with the given hash exists."""
         cursor = self._conn.execute(

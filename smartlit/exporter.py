@@ -1,8 +1,10 @@
 """Batch export and reporting for SmartLit."""
 
 import csv
+import hashlib
 import json
 import re
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -44,8 +46,20 @@ class Exporter:
         records = self._db.get_all_records()
         output_path = Path(output_path)
         lines: list[str] = []
-        for rec in records:
-            key = _make_cite_key(rec)
+        base_keys = [_make_cite_key(record) for record in records]
+        counts = Counter(base_keys)
+        reserved = set(base_keys)
+        for rec, base_key in zip(records, base_keys):
+            key = base_key
+            if counts[base_key] > 1:
+                # Keep old non-conflicting keys, and distinguish multilingual/same-title collisions.
+                digest = hashlib.sha256(rec.file_id.encode("utf-8")).hexdigest()[:12]
+                key = f"{base_key}-{digest}"
+                counter = 1
+                while key in reserved:
+                    key = f"{base_key}-{digest}-{counter}"
+                    counter += 1
+                reserved.add(key)
             title = rec.title or ""
             author_str = " and ".join(rec.authors) if rec.authors else ""
             year = rec.year or ""

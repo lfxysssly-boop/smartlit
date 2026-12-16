@@ -472,3 +472,192 @@ def test_relative_index_directories_are_independent(tmp_path, monkeypatch):
     finally:
         fresh.close()
         first.close()
+
+
+def _wait_for_pipeline_state(client, state):
+    import time
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        response = client.get("/api/pipeline/status")
+        if response.json()["data"]["state"] == state:
+            return response.json()["data"]
+        time.sleep(0.015)
+    pytest.fail(f"Did not observe pipeline state {state}: {response.text}")
+
+
+def _hold_first_extraction(pipe, monkeypatch):
+    from threading import Event
+
+    entered, release = Event(), Event()
+    original = pipe.ai_engine._call_llm
+
+    def hold(*args):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(8), "test did not release the current document"
+        return original(*args)
+
+    monkeypatch.setattr(pipe.ai_engine, "_call_llm", hold)
+    return entered, release
+
+
+def test_pause_waits_for_safe_boundary_and_resume_keeps_same_job(desktop, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, pipe, _ = desktop
+    source = tmp_path / "paused"
+    _make_pdf(source / "01.pdf", "Amber Controls Study")
+    _make_pdf(source / "02.pdf", "Amber Design Study")
+    entered, release = _hold_first_extraction(pipe, monkeypatch)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        job = worker.submit(client.post, "/api/import/scan", json={"scan_dir": str(source)})
+        try:
+            assert entered.wait(5)
+            response = client.post("/api/pipeline/pause")
+            assert response.status_code == 200
+            assert response.json()["data"]["state"] == "pausing"
+            assert response.json()["data"]["progress"]["completed"] == 0
+            release.set()
+            paused = _wait_for_pipeline_state(client, "paused")
+            assert paused["current_file"] is None
+            assert paused["progress"]["completed"] == paused["progress"]["pending"] == 1
+            assert not job.done()
+            assert client.post("/api/pipeline/resume").json()["data"]["state"] == "running"
+            reply = job.result(timeout=8)
+        finally:
+            release.set()
+            if not job.done():
+                client.post("/api/pipeline/stop")
+    assert reply.status_code == 200
+    finished = _wait_for_pipeline_state(client, "idle")
+    assert finished["progress"]["completed"] == 2
+    assert finished["progress"]["pending"] == 0
+
+
+@pytest.mark.parametrize("stop_while_paused", [False, True])
+def test_stop_finishes_current_file_and_keeps_remaining_records_pending(
+    desktop, tmp_path, monkeypatch, stop_while_paused,
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, pipe, _ = desktop
+    source = tmp_path / "stopped"
+    _make_pdf(source / "01.pdf", "Amber Controls Study")
+    _make_pdf(source / "02.pdf", "Amber Design Study")
+    entered, release = _hold_first_extraction(pipe, monkeypatch)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        job = worker.submit(client.post, "/api/import/scan", json={"scan_dir": str(source)})
+        try:
+            assert entered.wait(5)
+            if stop_while_paused:
+                assert client.post("/api/pipeline/pause").json()["data"]["state"] == "pausing"
+                release.set()
+                _wait_for_pipeline_state(client, "paused")
+            result = client.post("/api/pipeline/stop")
+            assert result.status_code == 200
+            assert result.json()["data"]["state"] in {"stopping", "idle"}
+        finally:
+            release.set()
+            if stop_while_paused and not job.done():
+                client.post("/api/pipeline/stop")
+        report = job.result(timeout=8)
+    assert report.status_code == 200 and report.json()["data"]["processed"] == 1
+    progress = _wait_for_pipeline_state(client, "idle")["progress"]
+    assert progress["completed"] == 1 and progress["pending"] == 1
+    assert client.get("/api/records?status=pending").json()["total"] == 1
+    resumed = client.post("/api/pipeline/run?resume=true")
+    assert resumed.status_code == 200 and resumed.json()["data"]["processed"] == 1
+    assert client.get("/api/records?status=completed").json()["total"] == 2
+
+
+def test_idle_controls_cannot_claim_success(desktop):
+    client, _, _ = desktop
+    for action in ("pause", "resume", "stop"):
+        assert client.post(f"/api/pipeline/{action}").status_code == 409
+
+
+def test_manual_category_updates_index_and_refresh_note_preserves_manual_content(desktop, tmp_path):
+    client, pipe, _ = desktop
+    pipe.config.vector_store.enabled = True
+    source = _make_pdf(tmp_path / "manual-category.pdf", "Amber Design Study")
+    assert client.post("/api/process", json={"file_path": str(source)}).json()["stats"]["processed"] == 1
+    record, = pipe.db.get_all_records()
+    before_note = record.obsidian_note_path.read_bytes()
+    before_note = before_note.replace(b"category:", b"# keep this metadata comment\r\ncategory:", 1)
+    before_note += b"\r\n## User annotations\r\nKeep this conclusion and the original page links.\r\n"
+    record.obsidian_note_path.write_bytes(before_note)
+    category = 'Thermal: "field notes"'
+    response = client.post(
+        f"/api/records/{record.file_id}/classify", json={"category": f"  {category} "},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["category"] == category
+    assert response.json()["data"]["method"] == "manual"
+    assert pipe.db.get_record(record.file_id).category == category
+    assert client.get("/api/records", params={"category": category}).json()["total"] == 1
+    evidence = client.post("/api/rag/query", json={
+        "question": "copper marker calibration",
+        "scope": category,
+    }).json()["data"]["sources"]
+    assert evidence and evidence[0]["file_id"] == record.file_id
+    # Saving the category does not silently edit an existing note.
+    assert record.obsidian_note_path.read_bytes() == before_note
+    rewritten = client.post(f"/api/records/{record.file_id}/sync")
+    assert rewritten.status_code == 200, rewritten.text
+    assert rewritten.json()["data"]["synced"] is True
+    assert rewritten.json()["data"]["file_id"] == record.file_id
+    after_note = record.obsidian_note_path.read_bytes()
+    assert len(list(record.obsidian_note_path.parent.glob("*.md"))) == 1
+    assert b"# keep this metadata comment\r\n" in after_note
+    assert after_note.replace(b"\r\n", b"\n").split(b"---\n", 2)[2] == (
+        before_note.replace(b"\r\n", b"\n").split(b"---\n", 2)[2]
+    )
+    header = after_note.decode().replace("\r\n", "\n").split("---\n", 2)[1]
+    assert yaml.safe_load(header)["category"] == category
+    repeat = client.post(f"/api/records/{record.file_id}/sync")
+    assert repeat.json()["data"]["synced"] is True
+    assert record.obsidian_note_path.read_bytes() == after_note
+
+
+def test_invalid_manual_classification_and_missing_note_do_not_create_files(desktop, tmp_path):
+    from smartlit.models import LiteratureRecord
+
+    client, pipe, _ = desktop
+    pending = LiteratureRecord(
+        file_id="synthetic-pending", original_path=tmp_path / "pending.pdf", file_hash="pending",
+    )
+    pipe.db.upsert_record(pending)
+    assert client.post(f"/api/records/{pending.file_id}/classify", json={"category": " "}).status_code == 422
+    assert client.post(f"/api/records/{pending.file_id}/classify", json={"category": "Science"}).status_code == 409
+    assert client.post(f"/api/records/{pending.file_id}/sync").status_code == 409
+    pipe.db.update_status(pending.file_id, ProcessingStatus.COMPLETED)
+    assert client.post(f"/api/records/{pending.file_id}/sync").status_code == 409
+    assert list(pipe.obsidian_writer.output_dir.glob("*.md")) == []
+
+
+def test_stopping_explicit_batch_does_not_start_the_next_file(desktop, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, pipe, _ = desktop
+    source = tmp_path / "explicit-batch"
+    files = [
+        _make_pdf(source / "first.pdf", "Amber Controls Study"),
+        _make_pdf(source / "second.pdf", "Amber Design Study"),
+    ]
+    entered, release = _hold_first_extraction(pipe, monkeypatch)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        job = worker.submit(client.post, "/api/process/batch", json={"file_paths": list(map(str, files))})
+        try:
+            assert entered.wait(5)
+            assert client.post("/api/pipeline/stop").json()["data"]["state"] == "stopping"
+        finally:
+            release.set()
+        response = job.result(timeout=8)
+    assert response.status_code == 200
+    assert response.json()["status"] == "stopped"
+    assert [row["status"] for row in response.json()["results"]] == ["submitted", "pending"]
+    assert client.get("/api/records?status=completed").json()["total"] == 1
+    assert client.get("/api/records?status=pending").json()["total"] == 1

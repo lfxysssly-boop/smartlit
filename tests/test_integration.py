@@ -47,6 +47,23 @@ def integration_config(tmp_path):
     return cfg
 
 
+def _write_text_pdf(path: Path, label: str) -> None:
+    """Exercise real PDF preprocessing without broken files or network providers."""
+    import pymupdf
+
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 90), "Synthetic literature fixture: " + label)
+        page.insert_text((72, 114), "Test of batch processing and storage consistency.")
+        doc.save(path)
+
+
+def _replace_placeholder_pdfs(papers: Path) -> None:
+    for source in papers.glob("*.pdf"):
+        source.unlink()
+        _write_text_pdf(source, source.stem)
+
+
 def _make_knowledge(title="Test Paper", year=2024):
     """Create a sample ExtractedKnowledge for mocking."""
     return ExtractedKnowledge(
@@ -394,9 +411,10 @@ class TestPerformanceBaseline:
         """Batch processing should complete and track batch count."""
         from smartlit.pipeline import Pipeline
 
-        # Add more files for batch testing
+        papers = tmp_path / "papers"
+        _replace_placeholder_pdfs(papers)
         for i in range(6):
-            (tmp_path / "papers" / f"extra_{i}.pdf").write_bytes(b"%PDF-1.4 fake content " + str(i).encode())
+            _write_text_pdf(papers / f"extra_{i}.pdf", f"Extra {i}")
 
         pipe = Pipeline(config=integration_config, batch_size=3)
 
@@ -421,10 +439,10 @@ class TestConcurrencySafety:
         """Pipeline with max_concurrent=1 processes all records safely."""
         from smartlit.pipeline import Pipeline
 
+        papers = tmp_path / "papers"
+        _replace_placeholder_pdfs(papers)
         for i in range(10):
-            (tmp_path / "papers" / f"paper_{i:03d}.pdf").write_bytes(
-                b"%PDF-1.4 fake content " + str(i).encode()
-            )
+            _write_text_pdf(papers / f"paper_{i:03d}.pdf", f"Paper {i}")
 
         pipe = Pipeline(config=integration_config)
 

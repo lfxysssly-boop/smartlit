@@ -43,6 +43,46 @@ AI extraction and classification can independently send text to model
 providers. Enabled sync integrations may send metadata or notes. Review those settings and avoid real documents and
 credentials for test runs. See [development checks](DEVELOPMENT.md).
 
+## Optional local language model
+
+SmartLit supports an OpenAI-compatible model server on the same machine.
+For example, with a **locally downloaded** GGUF from a trusted publisher,
+run llama.cpp in another terminal:
+
+```bash
+llama-server -m ./qwen2.5-0.5b-instruct-q4_k_m.gguf --host 127.0.0.1 --port 9931 -c 8192 -a qwen2.5-local --no-webui
+```
+
+Configure the API process with `SMARTLIT_AI_MODEL=openai/qwen2.5-local`,
+`SMARTLIT_AI_API_BASE=http://127.0.0.1:9931/v1`, and
+`SMARTLIT_CLASSIFIER_USE_LLM=false` to use rules for classification.
+For CLI configuration use:
+
+```yaml
+ai:
+  model: openai/qwen2.5-local
+  api_base: http://127.0.0.1:9931/v1
+classifier:
+  use_llm: false
+```
+
+The loopback connection needs no cloud account, does not use a system proxy,
+and does not fall back to cloud models. If you configure authentication on the
+local server, set a separate environment variable for its token and point
+`ai.api_key_env` at that variable. Don't reuse a cloud token for a local service.
+For structured extraction the server must support OpenAI-compatible JSON schema
+responses. Model weights are not part of the SmartLit installation. For a disconnected session, also
+set `LITELLM_LOCAL_MODEL_COST_MAP=True` before launching SmartLit.
+
+The model can make mistakes even when it returns valid JSON. SmartLit discards
+unsupported extracted DOI and citation numbers. Given sufficient index evidence,
+RAG can link a unique verbatim response to its exact fragment. Drafts with
+missing/invalid references or no matching source quotes are not displayed;
+SmartLit returns the original excerpts instead. A model-reviewed draft with
+matching quotations is still not independently fact-checked. Synthesis uses selected excerpts, not
+the full literature. Check the draft against the shown excerpts and original
+PDFs. A valid citation number only proves that the source was supplied.
+
 ## Import, inspect, and search
 
 The desktop UI accepts file paths **on the computer running the backend**.
@@ -84,3 +124,9 @@ one worker. Requests that start processing on the same service wait for
 the current job. Do not point multiple server processes at the same
 working directory. A limited CLI index rebuild only refreshes the
 selected records unless you explicitly request `--reset`.
+
+For a smoke test against a running loopback model, set
+`SMARTLIT_TEST_LOCAL_MODEL_URL=http://127.0.0.1:9931/v1` and
+`SMARTLIT_TEST_LOCAL_MODEL_NAME=openai/qwen2.5-local` and run
+`python -m pytest -q --allow-hosts=127.0.0.1,::1 tests/test_real_local_model.py`.
+This opt-in test generates its own PDFs. It does not use your library.

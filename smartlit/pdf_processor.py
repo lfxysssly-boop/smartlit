@@ -13,8 +13,9 @@ to MarkdownConverter for the actual conversion work.
 from __future__ import annotations
 
 import json
-import time
 import logging
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,13 @@ from typing import Any
 from smartlit.utils.logger import setup_logger
 
 logger: logging.Logger = setup_logger(__name__)
+
+_OCR_DPI = 150
+_MAX_OCR_PIXELS = 16_000_000
+
+
+class _LocalOcrError(RuntimeError):
+    """The explicitly selected local OCR path could not read a source page."""
 
 # Per-backend file size (MB) and page count limits
 # (hard_limit, soft_limit) — hard: block, soft: warn
@@ -88,6 +96,13 @@ class PDFProcessor:
         self.backend = backend
         self.max_pages = max_pages
         self.max_file_size_mb = max_file_size_mb
+        # A detector may toggle the converter's MinerU flag after construction.
+        # That is not the user's opt-in to local OCR with MarkItDown.
+        self._local_ocr = bool(enable_ocr and backend == "markitdown")
+        self._ocr_language = os.environ.get("SMARTLIT_OCR_LANGUAGE") or {
+            "ch": "chi_sim+eng",
+            "en": "eng",
+        }.get(language, language)
 
         self._converter = MarkdownConverter(
             backend=backend,
@@ -137,8 +152,24 @@ class PDFProcessor:
             metadata = dict(result.metadata)
             if page_count:
                 metadata["pages"] = page_count
+            content = result.markdown
+            ocr_pages = [row for row in page_texts if row.get("text_source") == "ocr"]
+            if ocr_pages:
+                metadata.update(
+                    ocr_engine="tesseract", ocr_language=self._ocr_language,
+                    ocr_pages=[row["page"] for row in ocr_pages],
+                )
+            if not content.strip():
+                content = self._page_markdown(page_texts)
+            elif ocr_pages:
+                content = f"{content.rstrip()}\n\n{self._page_markdown(ocr_pages)}"
+            if not content.strip():
+                logger.warning("No readable text in %s; a scanned PDF may require local OCR", pdf_path.name)
+                return None
+            if result.output_path and content != result.markdown:
+                result.output_path.write_text(content, encoding="utf-8")
             parse_result = ParseResult(
-                content=result.markdown,
+                content=content,
                 metadata=metadata,
                 images=result.images,
                 tables=result.tables,
@@ -152,7 +183,7 @@ class PDFProcessor:
             with open(output_file, "w", encoding="utf-8") as f:
                 json.dump(
                     {
-                        "content": result.markdown,
+                        "content": parse_result.content,
                         "metadata": parse_result.metadata,
                         "images": result.images,
                         "tables": result.tables,
@@ -167,12 +198,23 @@ class PDFProcessor:
 
             logger.info("Parse complete: %s (%d chars)", pdf_path.name, len(parse_result.content))
             return parse_result
+        except _LocalOcrError as exc:
+            logger.warning("Local OCR did not complete for %s: %s", pdf_path.name, exc)
+            return None
         except Exception:
             logger.exception("Failed to process PDF: %s", pdf_path)
             return None
 
+    @staticmethod
+    def _page_markdown(rows: list[dict[str, Any]]) -> str:
+        sections = []
+        for row in rows:
+            label = "OCR, " if row.get("text_source") == "ocr" else ""
+            sections.append(f"## {label}PDF page {row['page']}\n\n{row['text']}")
+        return "\n\n".join(sections)
+
     def _read_source_pages(self, path: Path) -> tuple[int, list[dict[str, Any]]]:
-        """Read local text with its 1-based physical page, never an inferred page."""
+        """Read original physical pages; OCR only explicitly selected raster pages."""
         try:
             import fitz
 
@@ -183,14 +225,47 @@ class PDFProcessor:
                 if not document.is_pdf or total > self.max_pages or document.needs_pass:
                     return 0, []
                 pages = []
+                tessdata = None
                 for i, page in enumerate(document, start=1):
                     text = page.get_text(sort=True).strip()
                     if text:
                         pages.append({"page": i, "text": text})
+                    elif self._local_ocr and page.get_image_info():
+                        if tessdata is None:
+                            tessdata = self._tessdata(fitz)
+                        image_size = page.rect.width * page.rect.height * (_OCR_DPI / 72) ** 2
+                        if not 0 < image_size <= _MAX_OCR_PIXELS:
+                            raise _LocalOcrError(f"PDF page {i} exceeds the local OCR raster limit")
+                        try:
+                            text_page = page.get_textpage_ocr(
+                                language=self._ocr_language, dpi=_OCR_DPI, full=True, tessdata=tessdata,
+                            )
+                            text = page.get_text(textpage=text_page, sort=True).strip()
+                        except Exception as exc:
+                            raise _LocalOcrError(f"Tesseract could not read PDF page {i}") from exc
+                        if text:
+                            pages.append({"page": i, "text": text, "text_source": "ocr"})
                 return total, pages
+        except _LocalOcrError:
+            raise
         except Exception:
             logger.debug("Source page evidence unavailable for %s", path, exc_info=True)
             return 0, []
+
+    def _tessdata(self, fitz: Any) -> str:
+        languages = self._ocr_language.split("+")
+        if any(not re.fullmatch(r"[a-zA-Z0-9_-]+", code) for code in languages):
+            raise _LocalOcrError("Review engine language codes in SMARTLIT_OCR_LANGUAGE")
+        try:
+            configured = os.environ.get("TESSDATA_PREFIX")
+            folder = Path(configured or fitz.get_tessdata())
+            if not all((folder / f"{code}.traineddata").is_file() for code in languages):
+                raise ValueError("Missing configured traineddata")
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise _LocalOcrError(
+                "OCR language data is unavailable; set TESSDATA_PREFIX to the installed tessdata directory"
+            ) from exc
+        return str(folder)
 
     def _precheck(self, pdf_path: Path) -> bool:
         """Pre-check file size and page count before conversion."""

@@ -13,7 +13,7 @@ Run the real browser-to-backend check from the repository root:
 
 ```sh
 python -m pip install .
-python web/tests/actual_workflow.py --rag
+python web/tests/actual_workflow.py --rag --controls --record-actions --synthesis
 ```
 
 This starts its own loopback-only SmartLit server and temporary SQLite database
@@ -29,8 +29,18 @@ For browser tests against a simulated API contract, start the built frontend
 with `npm --prefix web run preview -- --host 127.0.0.1`, then run
 `python web/tests/local_workflow.py` in another shell.
 
-The local acceptance does not treat drag-and-drop upload, in-page pause/resume/
-stop, changing an existing record's category, or manually writing its note
-again as supported. Those controls were unconnected or called a backend
-operation that does not implement the action. The UI now states the limits;
-normal pipeline classification and writing the note during import are separate.
+The import UI accepts local paths rather than browser uploads. The controls check
+pauses and stops at document boundaries, resumes without losing pending records,
+and verifies notes are written. The record-actions check saves a manual category
+and confirms that syncing it only updates the existing note's category (the
+body is preserved and no model/provider is called). Cancelling and repeating the
+action leave the original note unchanged.
+
+
+The synthesis check uses the real evidence-only result with no model configured.
+It verifies that selected documents have page-tagged evidence and that the
+Markdown download contains it. The simulated contract separately verifies the
+UI labels for generated answers without invoking a provider.
+The classification check also verifies that a batch move requires explicit
+source and target categories, previews without writing, and reports each result.
+The simulated contract adds a second page and a partial failure case.

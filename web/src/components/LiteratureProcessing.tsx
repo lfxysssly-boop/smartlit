@@ -3,13 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Cpu, FileText, FolderOpen, Pause, Play, Square } from "lucide-react";
 import { errorText, postJson, requestJson } from "../api";
 import type { PipelineProgress } from "../types";
 
+type PipelineState = "idle" | "running" | "pausing" | "paused" | "stopping";
+type Control = "pause" | "resume" | "stop";
+type Submission = "file" | "directory" | "pending";
+
 interface PipelineStatus {
-  state: "idle" | "running" | "paused" | "stopped";
+  state: PipelineState;
   current_file?: string | null;
   progress: Partial<PipelineProgress>;
 }
@@ -24,6 +28,14 @@ interface ProcessingStats {
 interface PipelineLog {
   message?: string;
 }
+
+const stateLabels: Record<PipelineState, string> = {
+  idle: "当前无活动任务",
+  running: "处理中",
+  pausing: "正在暂停：先完成进行中的文献",
+  paused: "已暂停",
+  stopping: "正在停止：先完成进行中的文献",
+};
 
 const stages: Record<string, string> = {
   started: "开始处理",
@@ -41,7 +53,9 @@ const action = "bg-[#163328] hover:bg-[#2d4a3e] text-white px-4 py-2 rounded-xl 
 export default function LiteratureProcessing() {
   const [filePath, setFilePath] = useState("");
   const [directory, setDirectory] = useState("");
-  const [busy, setBusy] = useState<"file" | "directory" | null>(null);
+  const [busy, setBusy] = useState<Submission | null>(null);
+  const [controlBusy, setControlBusy] = useState<Control | null>(null);
+  const statusRevision = useRef(0);
   const [result, setResult] = useState<ProcessingStats | null>(null);
   const [failure, setFailure] = useState("");
   const [status, setStatus] = useState<PipelineStatus | null>(null);
@@ -52,10 +66,14 @@ export default function LiteratureProcessing() {
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
       const options = { signal: controller.signal };
+      const revision = statusRevision.current;
+      function keep(snapshot: PipelineStatus | null) {
+        if (!controller.signal.aborted && revision === statusRevision.current) setStatus(snapshot);
+      }
       await Promise.allSettled([
         requestJson<{ data: PipelineStatus }>("/api/pipeline/status", options)
-          .then((payload) => setStatus(payload.data ?? null))
-          .catch(() => { if (!controller.signal.aborted) setStatus(null); }),
+          .then((payload) => keep(payload.data ?? null))
+          .catch(() => keep(null)),
         requestJson<{ data: { logs: (PipelineLog | string)[] } }>("/api/logs", options)
           .then(({ data }) => setLogs((data?.logs ?? []).map((log) =>
             typeof log === "string" ? log : log.message ?? "").filter(Boolean)))
@@ -67,17 +85,21 @@ export default function LiteratureProcessing() {
     return () => { controller.abort(); clearTimeout(timer); };
   }, []);
 
-  async function submit(event: FormEvent, kind: "file" | "directory") {
-    event.preventDefault();
+  const state = status?.state;
+  const canStart = state === "idle" && busy === null && controlBusy === null;
+
+  async function submit(kind: Submission) {
     const value = (kind === "file" ? filePath : directory).trim();
-    if (!value || busy) return;
+    if (!canStart || (kind !== "pending" && !value)) return;
     setBusy(kind);
     setFailure("");
     setResult(null);
     try {
       const stats = kind === "file"
         ? (await postJson<{ stats: ProcessingStats }>("/api/process", { file_path: value })).stats
-        : (await postJson<{ data: ProcessingStats }>("/api/import/scan", { scan_dir: value })).data;
+        : kind === "directory"
+          ? (await postJson<{ data: ProcessingStats }>("/api/import/scan", { scan_dir: value })).data
+          : (await requestJson<{ data: ProcessingStats }>("/api/pipeline/run?resume=true", { method: "POST" })).data;
       if (!stats || ![stats.scanned, stats.processed, stats.failed, stats.skipped_duplicates].every(Number.isFinite)) {
         throw new Error("后端没有返回可核对的处理结果");
       }
@@ -89,7 +111,25 @@ export default function LiteratureProcessing() {
     }
   }
 
-  const running = status?.state === "running" || status?.state === "paused";
+  async function control(command: Control) {
+    if (controlBusy) return;
+    setControlBusy(command);
+    setFailure("");
+    statusRevision.current++;
+    try {
+      const { data } = await requestJson<{ data: PipelineStatus }>("/api/pipeline/" + command, { method: "POST" });
+      if (!data || !stateLabels[data.state]) throw new Error("后端未确认任务状态");
+      setStatus(data);
+    } catch (error) {
+      setFailure(errorText(error));
+    } finally {
+      // Do not let an older poll overwrite a newer command acknowledgment.
+      statusRevision.current++;
+      setControlBusy(null);
+    }
+  }
+
+  const active = state !== undefined && state !== "idle";
   const progress = status?.progress;
   const total = progress?.total ?? 0;
   const completed = progress?.completed ?? 0;
@@ -115,16 +155,16 @@ export default function LiteratureProcessing() {
       )}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 flex flex-col gap-4">
-          <form onSubmit={(event) => void submit(event, "file")} className={card + " space-y-3"}>
+          <form onSubmit={(event) => { event.preventDefault(); void submit("file"); }} className={card + " space-y-3"}>
             <h2 className="flex gap-2 items-center font-serif text-lg font-bold text-[#163328]">
               <FileText className="size-5" /> 处理单篇文献
             </h2>
             <label className="text-xs font-semibold block" htmlFor="paper-path">单篇文件路径</label>
             <input id="paper-path" required value={filePath} onChange={(event) => setFilePath(event.target.value)}
               placeholder="例如 C:/Papers/示例.pdf" className={input} />
-            <button type="submit" className={action} disabled={busy !== null}>处理该文件</button>
+            <button type="submit" className={action} disabled={!canStart}>处理该文件</button>
           </form>
-          <form onSubmit={(event) => void submit(event, "directory")} className={card + " space-y-3"}>
+          <form onSubmit={(event) => { event.preventDefault(); void submit("directory"); }} className={card + " space-y-3"}>
             <h2 className="flex gap-2 items-center font-serif text-lg font-bold text-[#163328]">
               <FolderOpen className="size-5" /> 批量处理目录
             </h2>
@@ -133,7 +173,7 @@ export default function LiteratureProcessing() {
               onChange={(event) => setDirectory(event.target.value)}
               placeholder="例如 C:/Papers" className={input} />
             <p className="text-xs text-[#727974]">只填写要处理的目录。此操作是一次扫描，不会开启持续监听。</p>
-            <button type="submit" className={action} disabled={busy !== null}>扫描并处理目录</button>
+            <button type="submit" className={action} disabled={!canStart}>扫描并处理目录</button>
           </form>
           <p className="text-xs text-[#424844]">解析方式和 AI 服务依后端配置。处理真实文献前，请确认是否允许内容发送给外部模型。</p>
         </div>
@@ -142,14 +182,13 @@ export default function LiteratureProcessing() {
             <h2 className="flex gap-2 items-center font-serif text-lg font-bold text-[#163328]">
               <Cpu className="size-5" /> 处理状态
             </h2>
-            <p className="text-sm mt-3">
-              {status?.state === "paused" ? "已暂停" : running ? "处理中" : busy ?
-                "等待处理结果" : status ? "当前无活动任务" : "尚未收到后端状态"}
+            <p aria-live="polite" className="text-sm mt-3">
+              {active ? stateLabels[state] : busy ? "等待处理结果" : state ? stateLabels[state] : "尚未收到后端状态"}
             </p>
-            {running && status?.current_file && (
+            {active && status?.current_file && (
               <p className="text-xs font-mono break-all mt-2">{status.current_file}</p>
             )}
-            {running && progress?.current_stage && <p className="text-xs mt-1">
+            {active && progress?.current_stage && <p className="text-xs mt-1">
               {stages[progress.current_stage] ?? progress.current_stage}
             </p>}
             {total > 0 && <div className="space-y-3 mt-3">
@@ -168,17 +207,25 @@ export default function LiteratureProcessing() {
               </div>
             </div>}
             <div className="flex flex-wrap gap-2 mt-4 pt-3 border-t border-[#ebefeb]" aria-label="处理控制">
-              <button type="button" className={action + " flex items-center gap-1"} disabled>
+              <button type="button" className={action + " flex items-center gap-1"} disabled={controlBusy !== null || state !== "running"}
+                onClick={() => void control("pause")}>
                 <Pause className="size-3.5" /> 暂停分析
               </button>
-              <button type="button" className={action + " flex items-center gap-1"} disabled>
+              <button type="button" className={action + " flex items-center gap-1"} disabled={controlBusy !== null || (state !== "pausing" && state !== "paused")}
+                onClick={() => void control("resume")}>
                 <Play className="size-3.5" /> 恢复分析
               </button>
-              <button type="button" className={action + " flex items-center gap-1"} disabled>
+              <button type="button" className={action + " flex items-center gap-1"} disabled={controlBusy !== null || !active || state === "stopping"}
+                onClick={() => void control("stop")}>
                 <Square className="size-3.5" /> 停止分析
               </button>
+              {state === "idle" && pending > 0 && (
+                <button type="button" className={action} disabled={!canStart} onClick={() => void submit("pending")}>
+                  继续待处理
+                </button>
+              )}
             </div>
-            <p className="text-xs mt-2 text-[#727974]">后端尚未提供可用的网页暂停、恢复或停止控制。</p>
+            <p className="text-xs mt-2 text-[#727974]">暂停或停止时，正在处理的文献会先完成。停止后，未开始的文献仍可继续处理。</p>
           </section>
           <section className="bg-[#181d1a] text-[#c1c8c3] rounded-2xl p-4 shadow-academic" aria-label="后端日志">
             <h2 className="text-xs font-semibold text-[#a4d0bc] mb-2">后端日志</h2>

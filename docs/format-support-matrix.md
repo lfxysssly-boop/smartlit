@@ -5,7 +5,7 @@
 | 格式 | 扩展名 | 处理方式 | 备注 |
 |------|--------|----------|------|
 | PDF | `.pdf` | 默认本机 MarkItDown | 自动回退不选择云端 |
-| Word | `.docx` | LibreOffice 转 PDF → 解析 | 需要 LibreOffice |
+| Word | `.docx` | 默认本机 MarkItDown 直读 | 保留可提取的正文与表格；不声称原始页码或版式一致 |
 | CAJ | `.caj` | 格式转换 → 解析 | 知网专有格式 |
 | NH | `.nh` | 格式转换 → 解析 | 知网专有格式 |
 | KDH | `.kdh` | 格式转换 → 解析 | 知网专有格式 |
@@ -63,3 +63,5 @@
 - 可打印字符比例 < min_printable_ratio
 
 适用场景：扫描版 PDF、图片型 PDF。
+
+默认 Office 后端对 DOCX 不经 PDF 转换、PDF 清洗或 PDF 大小阈值。检索指向原 DOCX 文献条目，不能从重排的 Word 文档推测固定页码。

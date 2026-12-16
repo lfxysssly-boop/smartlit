@@ -46,6 +46,7 @@ export default function RagAssistant() {
   const [question, setQuestion] = useState("");
   const [scope, setScope] = useState("all");
   const [limit, setLimit] = useState(5);
+  const [generate, setGenerate] = useState(false);
   const [categories, setCategories] = useState<string[]>([]);
   const [result, setResult] = useState<RagResult | null>(null);
   const [history, setHistory] = useState<{ question: string; result: RagResult }[]>([]);
@@ -71,7 +72,7 @@ export default function RagAssistant() {
     setResult(null);
     try {
       const { data } = await postJson<{ data: RagResult }>("/api/rag/query", {
-        question: text, scope, top_k: limit, include_sources: true, generate: false,
+        question: text, scope, top_k: limit, include_sources: true, generate,
       });
       if (!data || !modes[data.mode] || !Array.isArray(data.sources)) {
         throw new Error("后端未返回带来源标记的检索结果");
@@ -99,7 +100,7 @@ export default function RagAssistant() {
     <div className="flex flex-col gap-6 w-full max-w-5xl mx-auto py-2">
       <header>
         <h1 className="font-serif text-3xl font-bold text-[#163328]">智库问答</h1>
-        <p className="text-sm text-[#424844] mt-1">先查书库中的证据。此页面不主动请求外部模型生成答案。</p>
+        <p className="text-sm text-[#424844] mt-1">默认只查书库证据；也可以主动请求由已配置的模型生成回答。</p>
       </header>
       <form onSubmit={(event) => void query(event)} className={panel + " space-y-3"}>
         <label className="flex gap-2 items-center text-sm" htmlFor="query-text">
@@ -121,9 +122,14 @@ export default function RagAssistant() {
               onChange={(event) => setLimit(Number(event.target.value))} className={input + " mt-1"} />
           </label>
           <button type="submit" disabled={loading} className="px-4 py-2 rounded-xl bg-[#163328] text-white text-sm disabled:opacity-50">
-            {loading ? "正在检索…" : "检索文献证据"}
+            {loading ? "正在检索…" : generate ? "检索并生成回答" : "检索文献证据"}
           </button>
         </div>
+        <label className="flex items-center gap-2 text-xs">
+          <input type="checkbox" checked={generate} onChange={(event) => setGenerate(event.target.checked)} disabled={loading} />
+          由已配置模型生成回答
+        </label>
+        {generate && <p className="text-xs text-[#727974]">如果配置了外部模型，问题和检索摘录可能发送到该服务。</p>}
       </form>
       {failure && <p className={panel + " text-[#ba1a1a]"} role="alert">{failure}</p>}
       <div className="grid md:grid-cols-2 gap-4">

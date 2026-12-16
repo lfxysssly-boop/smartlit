@@ -45,7 +45,10 @@ jobs:
           tests/test_markdown_converter_phase3.py tests/test_mineru_enhanced.py
           tests/test_backend_limits.py tests/test_pdf_processor.py
           tests/test_caj_parser.py tests/test_package_resources.py tests/test_prompt_manager.py
-          tests/test_product_workflow.py tests/test_retrieval_evidence.py
+          tests/test_product_workflow.py tests/test_retrieval_evidence.py tests/test_docx_workflow.py
+          tests/test_desktop_services.py tests/test_scheduler.py tests/test_sync_contracts.py
+          tests/test_zotero_connector.py tests/test_local_model_contract.py
+          tests/test_bibliography_portability.py tests/test_local_pdf_ocr.py
 
   frontend:
     runs-on: ubuntu-latest
