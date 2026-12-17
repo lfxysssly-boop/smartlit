@@ -858,7 +858,7 @@ class TestDMultiSync:
         )
         from smartlit.sync.feishu_sync import FeishuSync
         with patch("smartlit.sync.feishu_sync.requests.post") as mock_post:
-            mock_resp = MagicMock()
+            mock_resp = MagicMock(status_code=200)
             mock_resp.json.return_value = {
                 "code": 0,
                 "tenant_access_token": "t-test",
@@ -884,16 +884,16 @@ class TestDMultiSync:
         record = _make_record(file_id="bit1", title="Bitable Test")
 
         with patch("smartlit.sync.feishu_sync.requests.post") as mock_post:
-            token_resp = MagicMock()
+            token_resp = MagicMock(status_code=200)
             token_resp.json.return_value = {"code": 0, "tenant_access_token": "t", "expire": 7200}
             token_resp.raise_for_status = MagicMock()
 
             search_resp = MagicMock()
             search_resp.status_code = 200
-            search_resp.json.return_value = {"data": {"items": []}}
+            search_resp.json.return_value = {"code": 0, "data": {"items": []}}
 
-            create_resp = MagicMock()
-            create_resp.json.return_value = {"code": 0}
+            create_resp = MagicMock(status_code=200)
+            create_resp.json.return_value = {"code": 0, "data": {"record": {"record_id": "new-id"}}}
             create_resp.raise_for_status = MagicMock()
 
             mock_post.side_effect = [token_resp, search_resp, create_resp]
@@ -915,7 +915,7 @@ class TestDMultiSync:
         record = _make_record(file_id="conf_skip", title="Conflict Skip Test")
 
         with patch("smartlit.sync.feishu_sync.requests.post") as mock_post:
-            token_resp = MagicMock()
+            token_resp = MagicMock(status_code=200)
             token_resp.json.return_value = {"code": 0, "tenant_access_token": "t", "expire": 7200}
             token_resp.raise_for_status = MagicMock()
 
@@ -923,7 +923,7 @@ class TestDMultiSync:
             search_resp = MagicMock()
             search_resp.status_code = 200
             search_resp.json.return_value = {
-                "data": {"items": [{"record_id": "existing_id"}]}
+                "code": 0, "data": {"items": [{"record_id": "existing_id"}]}
             }
 
             mock_post.side_effect = [token_resp, search_resp]
@@ -944,26 +944,27 @@ class TestDMultiSync:
         )
         from smartlit.sync.feishu_sync import FeishuSync
         record = _make_record(file_id="conf_over", title="Conflict Overwrite Test")
+        cfg.bitable_field_map["file_id"] = "SmartLit ID"
 
         with patch("smartlit.sync.feishu_sync.requests.post") as mock_post:
-            token_resp = MagicMock()
+            token_resp = MagicMock(status_code=200)
             token_resp.json.return_value = {"code": 0, "tenant_access_token": "t", "expire": 7200}
             token_resp.raise_for_status = MagicMock()
 
             search_resp = MagicMock()
             search_resp.status_code = 200
             search_resp.json.return_value = {
-                "data": {"items": [{"record_id": "existing_id"}]}
+                "code": 0, "data": {"items": [{"record_id": "existing_id"}]}
             }
 
-            update_resp = MagicMock()
-            update_resp.json.return_value = {"code": 0}
-            update_resp.raise_for_status = MagicMock()
-
-            mock_post.side_effect = [token_resp, search_resp, update_resp]
+            update_resp = MagicMock(status_code=200)
+            update_resp.json.return_value = {"code": 0, "data": {"record": {"record_id": "existing_id"}}}
+            mock_post.side_effect = [token_resp, search_resp]
             fs = FeishuSync(cfg)
-            result = fs.sync(record)
-            assert result is True
+            with patch("smartlit.sync.feishu_sync.requests.put", return_value=update_resp) as put:
+                assert fs.sync(record) is True
+            assert put.call_args.args[0].endswith("/records/existing_id")
+            assert mock_post.call_count == 2
 
     def test_d08_sync_status_report(self):
         """D08: Comprehensive sync status report."""

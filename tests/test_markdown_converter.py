@@ -23,7 +23,7 @@ def _no_table_extraction(mc):
 class TestConstruction:
     def test_default_backend(self):
         mc = MarkdownConverter()
-        assert mc.backend == "cloud_agent"
+        assert mc.backend == "markitdown"
 
     def test_all_backends_accepted(self):
         for b in ("cloud_agent", "cloud_v4", "local_cli", "local_python", "markitdown"):
@@ -31,8 +31,8 @@ class TestConstruction:
             assert mc.backend == b
 
     def test_unknown_backend_returns_none(self, tmp_path):
-        # Disable auto_fallback so the fallback chain (which makes real
-        # network calls and subprocess invocations) is never triggered.
+        # Disable auto_fallback so the fallback chain (which can
+        # run local subprocesses) is never triggered.
         mc = MarkdownConverter(backend="nonexistent", auto_fallback=False)
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF")
@@ -84,7 +84,7 @@ class TestCloudAgent:
         dummy.write_bytes(b"%PDF-1.4")
         # Disable fallback to prevent unmocked backends from running on
         # unexpected errors; mock table extraction to avoid pydantic import.
-        mc = MarkdownConverter(backend="cloud_agent", auto_fallback=False, output_dir=tmp_path / "out")
+        mc = MarkdownConverter(backend="cloud_agent", allow_cloud_upload=True, auto_fallback=False, output_dir=tmp_path / "out")
 
         mock_resp_step1 = MagicMock()
         mock_resp_step1.json.return_value = {"code": 0, "data": {"task_id": "abc", "file_url": "https://upload.test"}}
@@ -112,8 +112,8 @@ class TestCloudAgent:
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
         # Disable fallback so only the primary backend is tested; the
-        # fallback chain would invoke real subprocess / network calls.
-        mc = MarkdownConverter(backend="cloud_agent", auto_fallback=False)
+        # fallback chain would invoke real subprocess / parser calls.
+        mc = MarkdownConverter(backend="cloud_agent", allow_cloud_upload=True, auto_fallback=False)
 
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"code": -1, "msg": "rate limited"}
@@ -126,12 +126,13 @@ class TestCloudAgent:
 # -- cloud_v4 backend ----------------------------------------------------
 
 class TestCloudV4:
-    def test_cloud_v4_requires_token(self, tmp_path):
+    def test_cloud_v4_requires_token(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MINERU_API_TOKEN", raising=False)
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        # Disable fallback to avoid triggering real subprocess / network
+        # Disable fallback to avoid triggering real subprocess / parser
         # calls in the local_cli and markitdown fallback backends.
-        mc = MarkdownConverter(backend="cloud_v4", api_token="", auto_fallback=False)
+        mc = MarkdownConverter(backend="cloud_v4", allow_cloud_upload=True, api_token="", auto_fallback=False)
         result = mc.convert(dummy)
         assert result is None
 
@@ -139,7 +140,7 @@ class TestCloudV4:
         """Test cloud_v4 delegates to _upload_for_url and _poll_v4."""
         dummy = tmp_path / "test.pdf"
         dummy.write_bytes(b"%PDF-1.4")
-        mc = MarkdownConverter(backend="cloud_v4", api_token="test-token")
+        mc = MarkdownConverter(backend="cloud_v4", allow_cloud_upload=True, api_token="test-token")
         mc.api_base_url = "https://api.test"
 
         mock_result = ConversionResult(
@@ -219,7 +220,7 @@ class TestMarkitdown:
         mock_result.text_content = "# MarkItDown Output"
 
         mock_markitdown = MagicMock()
-        mock_markitdown.MarkItDown.return_value.convert.return_value = mock_result
+        mock_markitdown.MarkItDown.return_value.convert_local.return_value = mock_result
 
         with patch.dict(sys.modules, {"markitdown": mock_markitdown}), \
              _no_table_extraction(mc):
@@ -228,6 +229,8 @@ class TestMarkitdown:
         assert result is not None
         assert result.markdown == "# MarkItDown Output"
         assert result.metadata["backend"] == "markitdown"
+        mock_markitdown.MarkItDown.assert_called_once_with(enable_plugins=False)
+        mock_markitdown.MarkItDown.return_value.convert_local.assert_called_once_with(dummy)
 
     def test_markitdown_not_installed(self, tmp_path):
         dummy = tmp_path / "test.pdf"

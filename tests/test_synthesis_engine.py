@@ -1,4 +1,6 @@
 ﻿"""Tests for synthesis engine (Phase 3 P3.5)."""
+import json
+
 import pytest
 from unittest.mock import patch, MagicMock
 from pathlib import Path
@@ -40,6 +42,8 @@ def sample_records(tmp_path):
     db_path = str(tmp_path / "test.db")
     db = Database(db_path)
     for i in range(3):
+        source = tmp_path / f"parsed_{i}.json"
+        source.write_text(json.dumps({"content": f"Measured {i} controls."}), encoding="utf-8")
         rec = LiteratureRecord(
             file_id=f"file_{i}",
             original_path=Path(f"/tmp/paper_{i}.pdf"),
@@ -48,6 +52,7 @@ def sample_records(tmp_path):
             authors=[f"Author {i}"],
             year=2024,
             status=ProcessingStatus.COMPLETED,
+            mineru_output_path=source,
         )
         db.upsert_record(rec)
     db.close()
@@ -91,7 +96,7 @@ def test_synthesis_generate_with_mock_llm(config, sample_records):
     config.database.path = sample_records
     engine = SynthesisEngine(config=config)
 
-    with patch("smartlit.synthesis_engine.call_llm", return_value=("", "gpt-4o-mini", 500)):
+    with patch("smartlit.synthesis_engine.call_llm", return_value=("Controls were measured [1].", "gpt-4o-mini", 500)):
         result = engine.generate(
             file_ids=["file_0", "file_1", "file_2"],
             synthesis_type="literature_review",

@@ -31,7 +31,7 @@ ai:
   default_granularity: "minimal"   # 提取粒度: minimal / standard / full_text
   max_retries: 3                   # 最大重试次数
   timeout_seconds: 120             # 超时时间
-  max_concurrent: 5                # 最大并发数
+  max_concurrent: 1                # 文档处理仅支持单工作线程
   temperature: 0.1                 # 温度参数
   cache_enabled: true              # 启用缓存
   input_format: "auto"             # 输入格式: auto / md / json
@@ -39,12 +39,17 @@ ai:
   custom_prompt_path: null          # 自定义提示词路径
 ```
 
-### mineru — MinerU 解析配置
+### mineru — 文档解析配置
+
+默认使用本机 MarkItDown。仅在启用 MinerU、显式设置 `allow_cloud_upload: true`、并选用 `cloud_agent` 或 `cloud_v4` 时才允许上传文件名和文档。Office 专用后端也遵守同样的限制。令牌或 `SMARTLIT_MINERU_BACKEND` 本身不代表授权。原有云端配置缺少许可时，若开启回退则尝试本机解析，否则解析失败。自动回退仅尝试本机后端，不会改用另一个云服务。
+
+上传前请检查配置中服务商的隐私和留存条款。该许可不控制 AI 提取、分类或同步，处理真实资料前请分别确认这些服务。CLI 的 YAML 配置不会被 Uvicorn 默认工厂自动加载。
 
 ```yaml
 mineru:
   enabled: true
-  backend: "cloud_agent"           # 后端: cloud_agent / cloud_v4 / local_cli / local_python / markitdown
+  allow_cloud_upload: false        # 仅明确同意时设为布尔值 true
+  backend: "markitdown"           # 后端: cloud_agent / cloud_v4 / local_cli / local_python / markitdown
   output_format: "markdown"        # 输出格式: markdown / json / text
   extract_images: true
   extract_tables: true

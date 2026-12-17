@@ -5,15 +5,16 @@
 
 export interface AcademicRecord {
   file_id: string;
-  title: string;
+  title: string | null;
   authors: string[];
-  year: number;
+  year: number | null;
   status: "completed" | "processing" | "failed" | "pending" | "converting" | "parsing" | "extracting" | "classifying";
-  category?: string;
-  error_message?: string;
+  category?: string | null;
+  error_message?: string | null;
   // Optional fields for extended display
   journal?: string;
   abstract?: string;
+  keyFindings?: string[];
   url?: string;
 }
 
@@ -23,7 +24,7 @@ export interface PipelineProgress {
   failed: number;
   pending: number;
   current_file?: string;
-  current_stage?: "ocr" | "layout_parsing" | "ai_extraction" | "indexing" | "idle";
+  current_stage?: string;
   stage_started_at?: number;
   started_at?: number;
 }

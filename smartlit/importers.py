@@ -1,11 +1,13 @@
 """General-purpose importers for SmartLit (Phase 2.2 T2.5+T2.6).
 
-Supports RIS, BibTeX, EndNote XML, and CSV import formats.
+Supports RIS, BibTeX, EndNote tagged text/XML, and CSV import formats.
 """
 from __future__ import annotations
 
 import csv
+import re
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -78,8 +80,15 @@ class BaseImporter(ABC):
     def format_name(self) -> str: ...
 
 
+def reference_text_encoding(path: Path) -> str:
+    """Decode common UTF-8/UTF-16 bibliography exports without guessing ANSI."""
+    with path.open("rb") as source:
+        prefix = source.read(2)
+    return "utf-16" if prefix in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+
+
 class RISImporter(BaseImporter):
-    """Import RIS format files."""
+    """Import RIS files and EndNote tagged text exported with an ENW extension."""
     SUPPORTED_EXTENSIONS: set[str] = {".ris", ".enw"}
 
     def can_import(self, file_path: Path) -> bool:
@@ -87,15 +96,23 @@ class RISImporter(BaseImporter):
 
     def import_file(self, file_path: Path) -> list[ImportedRecord]:
         file_path = Path(file_path)
-        if not file_path.exists():
-            logger.error("RIS file not found: %s", file_path)
-            return []
-        if not HAS_RISPY:
-            logger.error("rispy not installed")
+        if not file_path.is_file():
+            logger.error("Reference file not found: %s", file_path)
             return []
         try:
-            with open(file_path, encoding="utf-8") as risf:
-                entries = rispy.load(risf)
+            with file_path.open(encoding=reference_text_encoding(file_path)) as source:
+                if file_path.suffix.lower() == ".enw":
+                    first = next((line for line in source if line.strip()), "")
+                    source.seek(0)
+                    if first.startswith("%"):
+                        records = self._parse_endnote_tagged(source)
+                        logger.info("Imported %d tagged EndNote records: %s", len(records), file_path)
+                        return records
+                # Some sources distribute ordinary RIS under the .enw name.
+                if not HAS_RISPY:
+                    logger.error("rispy not installed for RIS import")
+                    return []
+                entries = rispy.load(source)
             records = []
             for entry in entries:
                 record = self._parse_ris_entry(entry)
@@ -104,8 +121,52 @@ class RISImporter(BaseImporter):
             logger.info("Imported %d records from RIS: %s", len(records), file_path)
             return records
         except Exception:
-            logger.exception("Failed to import RIS: %s", file_path)
+            logger.exception("Failed to import references: %s", file_path)
             return []
+
+    @staticmethod
+    def _parse_endnote_tagged(source: Iterable[str]) -> list[ImportedRecord]:
+        records: list[ImportedRecord] = []
+        fields: dict[str, list[str]] = {}
+        last: str | None = None
+
+        def first(tag: str) -> str | None:
+            return next((value for value in fields.get(tag, ()) if value), None)
+
+        def finish() -> None:
+            title = first("T")
+            if title:
+                kind = (first("0") or "article").lower()
+                journal = first("J")
+                if not journal and kind in {"journal article", "electronic article"}:
+                    journal = first("B")
+                records.append(ImportedRecord(
+                    title=title, authors=[value for value in fields.get("A", ()) if value],
+                    year=first("D"), doi=first("R"), abstract=first("X"),
+                    keywords=[value for value in fields.get("K", ()) if value],
+                    journal=journal, volume=first("V"), issue=first("N"), pages=first("P"),
+                    publisher=first("I"), isbn=first("@") if "book" in kind else None,
+                    url=first("U"), record_type=kind, source_format="endnote_tagged",
+                ))
+            fields.clear()
+
+        for raw in source:
+            line = raw.rstrip()
+            if not line:
+                finish()
+                last = None
+                continue
+            match = re.fullmatch(r"%(\S)(?:[ \t]+(.*))?", line)
+            if match:
+                tag, value = match.groups()
+                if tag == "0" and fields:
+                    finish()
+                fields.setdefault(tag, []).append(value or "")
+                last = tag
+            elif last is not None and not line.startswith("%"):
+                fields[last][-1] = (fields[last][-1] + "\n" + line.strip()).lstrip("\n")
+        finish()
+        return records
 
     def _parse_ris_entry(self, entry: dict[str, Any]) -> ImportedRecord | None:
         # rispy converts RIS tags to lowercase descriptive keys

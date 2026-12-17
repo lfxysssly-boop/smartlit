@@ -237,6 +237,7 @@ class TestRecordsAndLiterature:
             mock_result = MagicMock()
             mock_result.category = "AI"
             mock_result.confidence = 0.9
+            mock_result.method = "rule"
             MockCls.return_value.classify.return_value = mock_result
             r = client.post("/api/records/test-000/classify")
             assert r.status_code == 200
@@ -309,15 +310,15 @@ class TestPipelineControl:
 
     def test_pipeline_pause(self, client):
         r = client.post("/api/pipeline/pause")
-        assert r.status_code == 200
+        assert r.status_code == 409
 
     def test_pipeline_resume(self, client):
         r = client.post("/api/pipeline/resume")
-        assert r.status_code == 200
+        assert r.status_code == 409
 
     def test_pipeline_stop(self, client):
         r = client.post("/api/pipeline/stop")
-        assert r.status_code == 200
+        assert r.status_code == 409
 
     def test_process_requires_body(self, client):
         r = client.post("/api/process")

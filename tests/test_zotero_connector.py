@@ -231,19 +231,22 @@ class TestAttachmentResolution:
             result = zc._resolve_attachment_path("storage:test.pdf", "ABC123", conn)
             assert result == Path("/zotero/storage/storage/ABC123/test.pdf")
 
-    def test_absolute_path_returned_when_exists(self):
-        zc = ZoteroConnector(db_path="/some/db.sqlite")
+    def test_absolute_path_returned_when_exists(self, tmp_path):
+        paper = tmp_path / "Paper with spaces.pdf"
+        paper.write_bytes(b"%PDF-1.4")
+        assert paper.is_absolute()
+        zc = ZoteroConnector(auto_discover=False)
         conn = MagicMock()
-        with patch.object(Path, "exists", return_value=True):
-            result = zc._resolve_attachment_path(r"C:\Users\test\paper.pdf", "KEY", conn)
-            assert result == Path(r"C:\Users\test\paper.pdf")
+        assert zc._resolve_attachment_path(str(paper), "KEY", conn) == paper
+        conn.execute.assert_not_called()
 
-    def test_absolute_path_returns_none_when_missing(self):
-        zc = ZoteroConnector(db_path="/some/db.sqlite")
+    def test_absolute_path_returns_none_when_missing(self, tmp_path):
+        paper = tmp_path / "missing.pdf"
+        assert paper.is_absolute()
+        zc = ZoteroConnector(auto_discover=False)
         conn = MagicMock()
-        with patch.object(Path, "exists", return_value=False):
-            result = zc._resolve_attachment_path(r"C:\Users\test\missing.pdf", "KEY", conn)
-            assert result is None
+        assert zc._resolve_attachment_path(str(paper), "KEY", conn) is None
+        conn.execute.assert_not_called()
 
     def test_empty_path_returns_none(self):
         zc = ZoteroConnector(db_path="/some/db.sqlite")

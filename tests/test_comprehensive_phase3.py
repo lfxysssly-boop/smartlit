@@ -61,11 +61,13 @@ def client(app):
 
 
 @pytest.fixture
-def db_with_records(config):
+def db_with_records(config, tmp_path):
     """Insert sample records into the test DB."""
     from smartlit.db import Database
     db = Database(config.database.path)
     for i in range(3):
+        source = tmp_path / f"parsed_{i}.json"
+        source.write_text(json.dumps({"content": f"Measured {i} controls."}), encoding="utf-8")
         db.upsert_record(LiteratureRecord(
             file_id=f"test-{i:03d}",
             original_path=Path(f"/tmp/paper_{i}.pdf"),
@@ -75,6 +77,7 @@ def db_with_records(config):
             year=2024 - i,
             status=ProcessingStatus.COMPLETED,
             category="Computer Science" if i < 2 else None,
+            mineru_output_path=source,
         ))
     db.close()
     return config.database.path
@@ -281,17 +284,17 @@ class TestPipelineControl:
         r = client.get("/api/pipeline/status")
         assert r.status_code == 200
 
-    def test_pause_no_controller(self, client):
+    def test_pause_rejects_idle_pipeline(self, client):
         r = client.post("/api/pipeline/pause")
-        assert r.status_code == 200
+        assert r.status_code == 409
 
-    def test_resume_no_controller(self, client):
+    def test_resume_rejects_idle_pipeline(self, client):
         r = client.post("/api/pipeline/resume")
-        assert r.status_code == 200
+        assert r.status_code == 409
 
-    def test_stop_no_controller(self, client):
+    def test_stop_rejects_idle_pipeline(self, client):
         r = client.post("/api/pipeline/stop")
-        assert r.status_code == 200
+        assert r.status_code == 409
 
 
 # ============================================================
@@ -415,11 +418,11 @@ class TestRAGEngineUnit:
         from smartlit.rag_engine import RAGEngine
         store = MagicMock()
         store.query.return_value = [
-            {"id": "d1", "document": "doc1", "metadata": {"title": "T1"}, "distance": 0.3},
+            {"id": "d1", "document": "The copper control returned the expected reference temperature.", "metadata": {"title": "T1", "kind": "text"}, "distance": 0.3},
             {"id": "d2", "document": "doc2", "metadata": {"title": "T2"}, "distance": 0.4},
         ]
         engine = RAGEngine(vector_store=store, config=SmartLitConfig())
-        with patch("smartlit.rag_engine.call_llm", return_value=("Answer based on [1] and [2].", "gpt-4o-mini", 150)):
+        with patch("smartlit.rag_engine.call_llm", return_value=("The copper control returned the expected reference temperature. [1]", "gpt-4o-mini", 150)):
             result = engine.query("test", include_sources=True)
         assert len(result["sources"]) == 2
         assert result["tokens_used"] > 0
@@ -511,7 +514,8 @@ class TestSynthesisEngineUnit:
             )
         assert len(result["citations"]) == 3
         assert result["tokens_used"] > 0
-        assert result["verified"] is True
+        assert result["verified"] is False
+        assert result["citation_check"]["status"] == "valid"
 
 
 # ============================================================

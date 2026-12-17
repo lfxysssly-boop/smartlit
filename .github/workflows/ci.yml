@@ -1,0 +1,68 @@
+name: SmartLit local contracts
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installed-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      ANONYMIZED_TELEMETRY: "False"
+      HF_HUB_OFFLINE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install non-editable wheel and test dependencies
+        run: python -m pip install ".[dev]"
+      - run: python -m pip check
+      # -I ignores PYTHONUTF8; force UTF-8 for redirected output on Windows.
+      - run: python -I -X utf8 -m smartlit --help
+      - name: Check the installed package, not the checkout
+        # Windows event loops use loopback sockets; Unix uses socketpair.
+        run: >-
+          python -I -X utf8 -m pytest --import-mode=importlib -q --timeout=30
+          ${{ runner.os == 'Windows' && '--allow-hosts=127.0.0.1,::1' || '--disable-socket --allow-unix-socket' }}
+          tests/test_api_route_contract.py tests/test_api.py
+          tests/test_local_parsing.py tests/test_markdown_converter.py
+          tests/test_markdown_converter_phase3.py tests/test_mineru_enhanced.py
+          tests/test_backend_limits.py tests/test_pdf_processor.py
+          tests/test_caj_parser.py tests/test_package_resources.py tests/test_prompt_manager.py
+          tests/test_product_workflow.py tests/test_retrieval_evidence.py tests/test_docx_workflow.py
+          tests/test_desktop_services.py tests/test_scheduler.py tests/test_sync_contracts.py
+          tests/test_zotero_connector.py tests/test_local_model_contract.py
+          tests/test_bibliography_portability.py tests/test_local_pdf_ocr.py
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build

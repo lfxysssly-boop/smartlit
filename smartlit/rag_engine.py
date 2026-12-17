@@ -12,10 +12,11 @@ import re
 import uuid
 from typing import Any
 
+from smartlit.citations import citation_check, match_evidence
 from smartlit.config import SmartLitConfig
-from smartlit.vector_store import VectorStore
-from smartlit.utils.logger import setup_logger
 from smartlit.llm_utils import call_llm
+from smartlit.utils.logger import setup_logger
+from smartlit.vector_store import VectorStore
 
 logger = setup_logger("smartlit.rag_engine")
 
@@ -29,9 +30,9 @@ _RAG_PROMPT_ZH = """你是 SmartLit 学术文献分析助手。请根据以下�
 
 要求:
 1. 仅基于提供的文献内容回答，不得编造信息
-2. 每个关键论断必须标注来源编号 [1] [2] 等
+2. 每个论断后仅可使用以下确实存在的来源编号：{indices}。不可使用其他编号。
 3. 如果文献信息不足，请明确说明未找到相关信息
-4. 使用中文回答，保持学术严谨性
+4. 能直接回答时请逐字引用原文，不要翻译该引文；紧接真实来源编号。
 """
 
 _RAG_PROMPT_EN = """You are SmartLit academic literature analysis assistant. Answer the user question based on the retrieved literature fragments below.
@@ -43,9 +44,9 @@ User question: {question}
 
 Requirements:
 1. Only answer based on provided literature, do not fabricate information
-2. Every key assertion must cite source number [1] [2] etc.
+2. Cite only the following source numbers after each finding: {indices}. Never use any other number.
 3. If literature is insufficient, clearly state no relevant info found
-4. Maintain academic rigor
+4. Prefer one exact relevant sentence with its citation. Keep quotations in the original language.
 """
 
 # --- Fact verification prompt ---
@@ -62,7 +63,8 @@ _FACT_VERIFY_PROMPT_ZH = """你是一名学术评审。请验证以下回答中�
 2. 是否有任何论断没有来源支持（编造）
 3. 是否有任何来源编号指向不存在的文献
 
-以JSON格式输出：{{"verified": true/false, "hallucination_count": 0, "issues": ["问题1", "问题2"]}}
+逐字引用每个编号来源对应的原文作为证据，不能只重复编号。
+以JSON格式输出：{{"verified": true/false, "hallucination_count": 0, "issues": [], "evidence": [{{"source": 1, "quote": "逐字原文"}}]}}
 """
 
 _FACT_VERIFY_PROMPT_EN = """You are an academic reviewer. Verify whether each claim in the answer below is supported by the provided sources.
@@ -78,7 +80,8 @@ For each claim with a source number reference (e.g. [1], [2]), check:
 2. Whether any claims lack source support (hallucination)
 3. Whether any source numbers reference non-existent sources
 
-Output as JSON: {{"verified": true/false, "hallucination_count": 0, "issues": ["issue1", "issue2"]}}
+For every cited source, include an exact quote supporting the claim. A source number alone is not evidence.
+Output as JSON: {{"verified": true/false, "hallucination_count": 0, "issues": [], "evidence": [{{"source": 1, "quote": "verbatim text"}}]}}
 """
 
 # --- Domain keywords for retrieval decision ---
@@ -123,6 +126,7 @@ class RAGEngine:
         top_k: int = 5,
         include_sources: bool = True,
         language: str = "zh",
+        generate: bool = True,
     ) -> dict[str, Any]:
         """Execute a RAG query with four-layer Self-RAG anti-hallucination.
 
@@ -130,6 +134,7 @@ class RAGEngine:
             query_id, answer, confidence, layers, sources, model, tokens_used
         """
         query_id = str(uuid.uuid4())[:8]
+        retrieval_mode = getattr(self.vector_store, "retrieval_mode", "unknown")
 
         # ------------------------------------------------------------------
         # Layer 1: Retrieval Decision
@@ -142,6 +147,8 @@ class RAGEngine:
                       "Please ask questions related to indexed literature.")
             return {
                 "query_id": query_id,
+                "mode": "no_results",
+                "retrieval_mode": retrieval_mode,
                 "answer": msg_zh if language == "zh" else msg_en,
                 "confidence": 0.0,
                 "layers": {"retrieval_decision": decision},
@@ -153,11 +160,13 @@ class RAGEngine:
         # ------------------------------------------------------------------
         # Layer 2: Retrieval + Relevance verification
         # ------------------------------------------------------------------
-        results = self.vector_store.query(query_text=question, top_k=top_k)
+        results = self.vector_store.query(query_text=question, top_k=top_k, scope=scope)
 
         if not results:
             return {
                 "query_id": query_id,
+                "mode": "no_results",
+                "retrieval_mode": retrieval_mode,
                 "answer": "未在知识库中找到与问题相关的文献内容。请先处理并索引相关文献。",
                 "confidence": 0.0,
                 "layers": {"retrieval_decision": decision, "relevance": {"found": False}},
@@ -167,10 +176,14 @@ class RAGEngine:
             }
 
         # Relevance filtering — drop results with very high distance
-        results = self._filter_relevant(results, threshold=0.85)
+        results = self._filter_relevant(
+            results, threshold=0.65 if retrieval_mode == "semantic" else 0.85
+        )
         if not results:
             return {
                 "query_id": query_id,
+                "mode": "no_results",
+                "retrieval_mode": retrieval_mode,
                 "answer": "检索到的文献内容与问题相关性不足，请尝试更精确的提问。",
                 "confidence": 0.0,
                 "layers": {"retrieval_decision": decision, "relevance": {"found": False, "filtered": True}},
@@ -185,17 +198,21 @@ class RAGEngine:
         for i, r in enumerate(results, 1):
             doc = r.get("document", "")
             meta = r.get("metadata", {})
-            title = meta.get("title", f"Source {i}")
+            title = meta.get("title") or f"Source {i}"
             distance = r.get("distance", 0.0) or 0.0
             relevance = max(0.0, min(1.0, 1.0 - distance))
             pages = meta.get("pages", 0)
 
-            page_ref = f" ({pages} pages)" if pages else ""
+            page = meta.get("page")
+            page_ref = f" (p. {page})" if page else ""
             sources_text_parts.append(f"[{i}] {title}{page_ref}\n{doc}")
             source_items.append({
                 "index": i,
                 "title": title,
-                "excerpt": doc[:300],
+                "excerpt": doc[:500],
+                "page": page,
+                "file_id": meta.get("file_id", r.get("id", "")),
+                "kind": meta.get("kind", "metadata"),
                 "relevance": round(relevance, 3),
                 "pages": pages,
                 "id": r.get("id", ""),
@@ -207,14 +224,99 @@ class RAGEngine:
         # Layer 3: Generation + Fact Verification
         # ------------------------------------------------------------------
         prompt_tpl = _RAG_PROMPT_ZH if language == "zh" else _RAG_PROMPT_EN
-        prompt = prompt_tpl.format(sources=sources_text, question=question)
+        prompt = prompt_tpl.format(
+            sources=sources_text, question=question,
+            indices=" ".join(f"[{source['index']}]" for source in source_items),
+        )
 
+        def evidence_only(status, reason, model="none", usage=0, rejected_check=None):
+            if status == "rejected":
+                message = (
+                    "拟答未能通过出处核对，已保留原始文献片段。" if language == "zh"
+                    else "The draft did not pass the source check. Original excerpts are available."
+                )
+            else:
+                message = (
+                    "仅展示检索到的文献片段，未生成或核验回答。" if language == "zh"
+                    else "Retrieved excerpts only. No answer was generated or verified."
+                )
+            result = {
+                "query_id": query_id,
+                "mode": "retrieval_only",
+                "retrieval_mode": retrieval_mode,
+                "answer": message,
+                "confidence": 0.0,
+                "citation_check": citation_check("", 0, enabled=False),
+                "generation": {
+                    "status": status, "reason": reason, "model": model, "tokens_used": usage,
+                },
+                "layers": {
+                    "retrieval_decision": decision,
+                    "relevance": {"found": True, "result_count": len(results)},
+                    "fact_verification": {"verified": False, "note": reason},
+                },
+                "model": "none",
+                "tokens_used": 0,
+            }
+            if rejected_check is not None:
+                result["generation"]["draft_citation_check"] = rejected_check
+            if include_sources:
+                result["sources"] = source_items
+            return result
+
+        if not generate:
+            return evidence_only("not_requested", "not_run")
         answer, model_used, tokens_used = self._call_llm(prompt)
+        if not answer or model_used == "none":
+            return evidence_only("unavailable", "generation_unavailable", model_used, tokens_used)
 
-        # Fact verification
-        fact_check = self._verify_facts(answer, sources_text, language)
-
-        # Citation verification (legacy check)
+        references = citation_check(answer, len(results))
+        snippets = {
+            source["index"]: source["excerpt"]
+            for source in source_items if source["kind"] != "metadata"
+        }
+        # An exact quotation can be traced without trusting a model's own verdict.
+        # Strip bracket markers only after classifying them; invalid markers are not repaired.
+        quote = " ".join(re.sub(r"\s*\[[0-9]+\]", "", answer).split()).strip('\"“”')
+        matching = [
+            index for index, text in snippets.items()
+            if len(quote) >= 12 and quote in " ".join(text.split())
+        ]
+        exact = (
+            len(matching) == 1
+            and (references["status"] == "missing" or references["indices"] == matching)
+            and references["status"] != "invalid"
+        )
+        if exact:
+            index = matching[0]
+            if references["status"] == "missing":
+                answer = f"{answer} [{index}]"
+                references = citation_check(answer, len(results))
+            references["method"] = "exact_excerpt"
+            fact_check = {
+                "verified": True, "scope": "text_match_only",
+                "note": "verbatim_excerpt_matched",
+                "evidence": [{"source": index, "quote": quote}],
+            }
+        elif references["status"] != "valid":
+            return evidence_only(
+                "rejected", f"{references['status']}_citations", model_used, tokens_used, references,
+            )
+        else:
+            fact_check = self._verify_facts(
+                answer, sources_text, language, snippets, references["indices"],
+            )
+            if not fact_check.get("verified") or not fact_check.get("evidence"):
+                return evidence_only(
+                    "rejected", "evidence_not_verified", model_used, tokens_used, references,
+                )
+            # The reviewer and exact source quotes support displaying a draft;
+            # they do not constitute an independent factual verification.
+            fact_check.update(
+                verified=False, scope="model_review_with_exact_quotes",
+                model_review_passed=True, requires_human_review=True,
+            )
+            references["method"] = "reviewed_draft"
         citation_confidence = self._verify_citations(answer, len(results))
 
         # ------------------------------------------------------------------
@@ -241,8 +343,12 @@ class RAGEngine:
 
         result: dict[str, Any] = {
             "query_id": query_id,
+            "mode": "generated",
+            "retrieval_mode": retrieval_mode,
             "answer": answer,
             "confidence": confidence,
+            "citation_check": references,
+            "generation": {"status": "completed", "model": model_used, "tokens_used": tokens_used},
             "layers": layers,
             "model": model_used,
             "tokens_used": tokens_used,
@@ -303,7 +409,8 @@ class RAGEngine:
     # ------------------------------------------------------------------
 
     def _verify_facts(
-        self, answer: str, sources_text: str, language: str = "zh"
+        self, answer: str, sources_text: str, language: str = "zh",
+        snippets: dict[int, str] | None = None, referenced: list[int] | None = None,
     ) -> dict[str, Any]:
         """Use LLM to verify answer claims against sources.
 
@@ -325,21 +432,32 @@ class RAGEngine:
             json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
             if json_match:
                 parsed = json.loads(json_match.group())
+                evidence = match_evidence(
+                    parsed.get("evidence"), snippets or {}, referenced or [],
+                )
                 return {
-                    "verified": bool(parsed.get("verified", False)),
+                    "verified": (
+                        parsed.get("verified") is True
+                        and type(parsed.get("hallucination_count")) is int
+                        and parsed["hallucination_count"] == 0
+                        and parsed.get("issues") == []
+                        and bool(evidence)
+                        and _model != "none"
+                    ),
                     "hallucination_count": int(parsed.get("hallucination_count", 0)),
                     "issues": parsed.get("issues", []),
+                    "evidence": evidence,
+                    "note": "model_review_with_exact_quotes" if evidence else "source_quotes_not_verified",
                 }
         except Exception:
             logger.debug("Fact verification LLM call failed", exc_info=True)
 
-        # Fallback: use citation verification as proxy
-        citations = re.findall(r"\[(\d+)\]", answer)
+        # Citation syntax alone cannot verify a factual claim.
         return {
-            "verified": len(citations) > 0,
-            "hallucination_count": 0,
-            "issues": [] if citations else ["No citations found in answer"],
-            "note": "fallback_used",
+            "verified": False,
+            "hallucination_count": None,
+            "issues": ["Fact verification unavailable"],
+            "note": "verification_unavailable",
         }
 
     # ------------------------------------------------------------------
@@ -440,21 +558,8 @@ class RAGEngine:
         if not answer or num_sources == 0:
             return 0.0
 
-        citations = re.findall(r"\[(\d+)\]", answer)
+        citations = re.findall(r"\[([0-9]+)\]", answer)
         if not citations:
-            # No citations found - lower confidence
             return 0.3
-
-        valid = sum(1 for c in citations if 1 <= int(c) <= num_sources)
-        total = len(citations)
-
-        if total == 0:
-            return 0.3
-
-        citation_ratio = valid / total
-        has_enough = len(citations) >= 1
-
-        # Confidence: weighted by citation validity and presence
-        base = 0.5 if has_enough else 0.3
-        confidence = base + (0.5 * citation_ratio)
-        return round(min(1.0, confidence), 2)
+        valid = sum(1 for value in citations if len(value) <= 9 and 1 <= int(value) <= num_sources)
+        return round(0.5 + 0.5 * valid / len(citations), 2)

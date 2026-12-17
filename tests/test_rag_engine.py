@@ -41,7 +41,7 @@ def mock_vector_store():
         {
             "id": "doc1",
             "document": "This study examines the effects of climate change on biodiversity.",
-            "metadata": {"title": "Climate Change and Biodiversity", "authors": "Smith et al."},
+            "metadata": {"title": "Climate Change and Biodiversity", "authors": "Smith et al.", "kind": "text"},
             "distance": 0.3,
         },
         {
@@ -85,13 +85,14 @@ def test_rag_query_with_mock_llm(mock_vector_store, config):
     from smartlit.rag_engine import RAGEngine
     engine = RAGEngine(vector_store=mock_vector_store, config=config)
 
-    with patch("smartlit.rag_engine.call_llm", return_value=("Based on [1] and [2], climate change affects biodiversity.", "gpt-4o-mini", 150)):
+    with patch("smartlit.rag_engine.call_llm", return_value=("This study examines the effects of climate change on biodiversity. [1]", "gpt-4o-mini", 150)):
         result = engine.query("How does climate change affect biodiversity?")
 
     assert "answer" in result
     assert "confidence" in result
     assert "sources" in result
     assert len(result["sources"]) == 2
+    assert result["mode"] == "generated"
     assert result["tokens_used"] > 0
 
 

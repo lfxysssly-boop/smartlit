@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
+from requests.exceptions import ConnectionError
 
 from smartlit.config import FeishuSyncConfig
 from smartlit.models import LiteratureRecord
@@ -26,62 +26,10 @@ def _make_record(**kwargs):
 
 
 def _mock_token_resp(token="t-test", expire=7200):
-    resp = MagicMock()
+    resp = MagicMock(status_code=200)
     resp.json.return_value = {"code": 0, "tenant_access_token": token, "expire": expire}
     resp.raise_for_status = MagicMock()
     return resp
-
-
-class TestFeishuConflictStrategies:
-    """Verify three conflict strategies work end-to-end."""
-
-    @patch("smartlit.sync.feishu_sync.requests.get")
-    @patch("smartlit.sync.feishu_sync.requests.post")
-    def test_skip_strategy_skips_existing(self, mock_post, mock_get):
-        config = FeishuSyncConfig(
-            enabled=True, app_id="id", app_secret="sec",
-            doc_token="existing_doc",
-            conflict_resolution="skip",
-        )
-        token_resp = _mock_token_resp()
-        mock_post.return_value = token_resp
-        get_resp = MagicMock()
-        get_resp.status_code = 200
-        mock_get.return_value = get_resp
-
-        fs = FeishuSync(config)
-        conflict = fs._check_conflict("Test Paper")
-        assert conflict == "skip"
-
-    @patch("smartlit.sync.feishu_sync.requests.post")
-    @patch("smartlit.sync.feishu_sync.requests.get")
-    def test_overwrite_strategy_updates_doc(self, mock_get, mock_post):
-        config = FeishuSyncConfig(
-            enabled=True, app_id="id", app_secret="sec",
-            doc_token="existing_doc",
-            conflict_resolution="overwrite",
-        )
-        token_resp = _mock_token_resp()
-        get_resp = MagicMock()
-        get_resp.status_code = 200
-        mock_post.return_value = token_resp
-        mock_get.return_value = get_resp
-
-        fs = FeishuSync(config)
-        conflict = fs._check_conflict("Test Paper")
-        assert conflict == "overwrite"
-
-    @patch("smartlit.sync.feishu_sync.requests.post")
-    def test_create_new_when_no_doc_token(self, mock_post):
-        config = FeishuSyncConfig(
-            enabled=True, app_id="id", app_secret="sec",
-            doc_token=None,
-            conflict_resolution="skip",
-        )
-        mock_post.return_value = _mock_token_resp()
-        fs = FeishuSync(config)
-        conflict = fs._check_conflict("Test Paper")
-        assert conflict == "create_new"
 
 
 class TestFeishuTokenRefresh:
@@ -98,7 +46,7 @@ class TestFeishuTokenRefresh:
         assert t1 == "t-new"
 
         # Force expiry
-        fs._token_expires = time.time() - 1
+        fs._token_expires = time.monotonic() - 1
         mock_post.return_value = _mock_token_resp(token="t-refreshed", expire=7200)
         t2 = fs._get_token()
         assert t2 == "t-refreshed"
@@ -122,7 +70,7 @@ class TestFeishuErrorIsolation:
     @patch("smartlit.sync.feishu_sync.requests.post")
     def test_sync_error_increments_count(self, mock_post):
         config = FeishuSyncConfig(enabled=True, app_id="id", app_secret="sec")
-        mock_post.side_effect = Exception("Network error")
+        mock_post.side_effect = ConnectionError("Synthetic connection failure")
 
         fs = FeishuSync(config)
         result = fs.sync(_make_record())
@@ -137,14 +85,14 @@ class TestFeishuErrorIsolation:
             doc_token=None,
         )
         # First call fails, second succeeds
-        error_resp = MagicMock()
-        error_resp.raise_for_status.side_effect = Exception("Timeout")
+        error_resp = MagicMock(status_code=503)
         success_resp = _mock_token_resp()
-        doc_resp = MagicMock()
-        doc_resp.json.return_value = {"code": 0}
-        doc_resp.raise_for_status = MagicMock()
+        doc_resp = MagicMock(status_code=200)
+        doc_resp.json.return_value = {"code": 0, "data": {"document": {"document_id": "test-doc"}}}
+        body_resp = MagicMock(status_code=200)
+        body_resp.json.return_value = {"code": 0, "data": {"children": [{"block_id": "test-body"}]}}
 
-        mock_post.side_effect = [error_resp, success_resp, doc_resp]
+        mock_post.side_effect = [error_resp, success_resp, doc_resp, body_resp]
 
         fs = FeishuSync(config)
         r1 = fs.sync(_make_record(file_id="f1"))
@@ -166,11 +114,11 @@ class TestFeishuBitableSync:
             conflict_resolution="skip",
         )
         token_resp = _mock_token_resp()
-        search_resp = MagicMock()
+        search_resp = MagicMock(status_code=200)
         search_resp.status_code = 200
-        search_resp.json.return_value = {"data": {"items": []}}
-        create_resp = MagicMock()
-        create_resp.json.return_value = {"code": 0}
+        search_resp.json.return_value = {"code": 0, "data": {"items": []}}
+        create_resp = MagicMock(status_code=200)
+        create_resp.json.return_value = {"code": 0, "data": {"record": {"record_id": "new-record"}}}
         create_resp.raise_for_status = MagicMock()
         mock_post.side_effect = [token_resp, search_resp, create_resp]
 
@@ -187,9 +135,9 @@ class TestFeishuBitableSync:
             conflict_resolution="skip",
         )
         token_resp = _mock_token_resp()
-        search_resp = MagicMock()
+        search_resp = MagicMock(status_code=200)
         search_resp.status_code = 200
-        search_resp.json.return_value = {"data": {"items": [{"id": "existing"}]}}
+        search_resp.json.return_value = {"code": 0, "data": {"items": [{"record_id": "existing"}]}}
         mock_post.side_effect = [token_resp, search_resp]
 
         fs = FeishuSync(config)

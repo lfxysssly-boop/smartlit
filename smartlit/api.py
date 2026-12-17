@@ -4,10 +4,12 @@ Adds WebSocket progress, batch processing, export endpoints, and rate limiting.
 """
 import asyncio
 import json
+import threading
 import time
 from collections import defaultdict
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from smartlit.config import SmartLitConfig
 from smartlit.db import Database
@@ -25,8 +27,9 @@ try:
     from fastapi import FastAPI, HTTPException, Depends, Query, WebSocket, WebSocketDisconnect, Request
     from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
     from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
-    from starlette.staticfiles import StaticFiles
-    from pydantic import BaseModel
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.routing import APIRoute
+    from pydantic import BaseModel, Field, field_validator
     _DEPS_AVAILABLE = True
 except ImportError:
     _DEPS_AVAILABLE = False
@@ -69,7 +72,21 @@ def create_app(
     _require_deps()
     config = config or SmartLitConfig()
 
+    scheduler_holder: dict[str, Any] = {"scheduler": None}
+    scheduler_lock = threading.Lock()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        scheduler = scheduler_holder["scheduler"]
+        if scheduler is not None:
+            await asyncio.to_thread(scheduler.stop)
+        watcher = watcher_holder["watcher"]
+        if watcher is not None:
+            await asyncio.to_thread(watcher.stop)
+
     app = FastAPI(
+        lifespan=lifespan,
         title="SmartLit API",
         description="Academic literature processing API with batch processing, "
                     "real-time progress (WebSocket), and export capabilities.",
@@ -86,6 +103,8 @@ def create_app(
     )
 
     _pipeline = pipeline
+    _pipeline_lock = threading.Lock()
+    _record_action_lock = threading.Lock()
     watcher_holder: dict[str, Any] = {"watcher": None}
     limiter = RateLimiter(max_requests=rate_limit, window_seconds=rate_window)
     security = HTTPBearer(auto_error=False)
@@ -100,7 +119,9 @@ def create_app(
     def _get_pipeline() -> Pipeline:
         nonlocal _pipeline
         if _pipeline is None:
-            _pipeline = Pipeline(config=config)
+            with _pipeline_lock:
+                if _pipeline is None:
+                    _pipeline = Pipeline(config=config)
         return _pipeline
 
     def _check_auth(
@@ -192,6 +213,9 @@ def create_app(
         file_path: str
         resume: bool = False
 
+    class ImportScanRequest(BaseModel):
+        scan_dir: str | None = None
+
     class ProcessResponse(BaseModel):
         status: str
         stats: dict[str, Any]
@@ -218,6 +242,7 @@ def create_app(
         year: int | None = None
         status: str
         error_message: str | None = None
+        category: str | None = None
 
     class RecordsResponse(BaseModel):
         records: list[RecordItem]
@@ -235,51 +260,57 @@ def create_app(
     def health():
         return HealthResponse(status="ok", version="0.0.1")
 
+    def _resolve_document_path(raw: str) -> Path:
+        file_path = Path(raw).expanduser()
+        if ".." in file_path.parts:
+            raise HTTPException(status_code=403, detail="Path outside requested scope")
+        file_path = file_path.resolve()
+        if not file_path.is_file():
+            raise HTTPException(status_code=404, detail="Document file not found")
+        if file_path.suffix.lower() not in config.scan.file_extensions:
+            raise HTTPException(status_code=415, detail="Unsupported document format")
+        return file_path
+
     @app.post("/process", response_model=ProcessResponse,
               dependencies=[Depends(_check_auth)])
     def process_file(req: ProcessRequest):
-        file_path = Path(req.file_path)
-        if ".." in file_path.parts:
-            raise HTTPException(status_code=403, detail="Path traversal detected")
-        file_path = file_path.resolve()
-        if not file_path.exists():
-            raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
-        pipe = _get_pipeline()
-        original_scan_dir = pipe.scan_dir
-        pipe.scan_dir = str(file_path.parent)
-        try:
-            stats = pipe.run(resume=req.resume)
-        finally:
-            pipe.scan_dir = original_scan_dir
+        file_path = _resolve_document_path(req.file_path)
+        stats = _get_pipeline().run(resume=req.resume, paths=[file_path])
         _invalidate_stats_cache()
-        return ProcessResponse(status="submitted", stats=stats)
+        status = "stopped" if stats["stopped"] else ("failed" if stats["failed"] else "submitted")
+        return ProcessResponse(status=status, stats=stats)
 
     @app.post("/process/batch", response_model=BatchProcessResponse,
               dependencies=[Depends(_check_auth)])
     def process_batch(req: BatchProcessRequest):
-        """Submit multiple files for batch processing."""
-        pipe = _get_pipeline()
-        results = []
-        for fp in req.file_paths:
-            file_path = Path(fp)
-            if ".." in file_path.parts:
-                results.append({"file_path": fp, "status": "access_denied"})
-                continue
-            file_path = file_path.resolve()
-            if not file_path.exists():
-                results.append({"file_path": fp, "status": "not_found"})
-                continue
-            original_scan_dir = pipe.scan_dir
-            pipe.scan_dir = str(file_path.parent)
+        """Process only the listed files, with individual outcomes."""
+        statuses = {403: "access_denied", 404: "not_found", 415: "unsupported"}
+        results: list[dict[str, Any]] = []
+        slots: dict[Path, int] = {}
+        for raw in req.file_paths:
             try:
-                stats = pipe.run(resume=req.resume)
-                results.append({"file_path": fp, "status": "submitted", "stats": stats})
-            except Exception as e:
-                results.append({"file_path": fp, "status": "error", "error": str(e)})
-            finally:
-                pipe.scan_dir = original_scan_dir
+                file_path = _resolve_document_path(raw)
+            except HTTPException as exc:
+                results.append({"file_path": raw, "status": statuses[exc.status_code]})
+                continue
+            if file_path in slots:
+                results.append({
+                    "file_path": raw, "status": "submitted",
+                    "stats": {"scanned": 1, "processed": 0, "failed": 0, "skipped_duplicates": 1},
+                })
+                continue
+            slots[file_path] = len(results)
+            results.append({"file_path": raw})
+        stopped = False
+        if slots:
+            outcomes: dict[Path, dict[str, Any]] = {}
+            stats = _get_pipeline().run(resume=req.resume, paths=list(slots), file_results=outcomes)
+            stopped = stats["stopped"]
+            for file_path, slot in slots.items():
+                results[slot].update(outcomes[file_path])
+        _invalidate_stats_cache()
         return BatchProcessResponse(
-            status="completed",
+            status="stopped" if stopped else "completed",
             submitted=len(req.file_paths),
             results=results,
         )
@@ -305,6 +336,9 @@ def create_app(
         page: int = Query(1, ge=1),
         page_size: int = Query(20, ge=1, le=100),
         status: str | None = Query(None),
+        search: str | None = Query(None, max_length=256),
+        category: str | None = Query(None, max_length=128),
+        year: int | None = Query(None),
     ):
         pipe = _get_pipeline()
         if status:
@@ -315,6 +349,15 @@ def create_app(
             all_records = pipe.db.get_records_by_status(st)
         else:
             all_records = pipe.db.get_all_records()
+        if search and (keyword := search.strip().casefold()):
+            all_records = [
+                r for r in all_records
+                if keyword in " ".join([r.title or "", *r.authors, r.doi or ""]).casefold()
+            ]
+        if category and (category_key := category.strip().casefold()):
+            all_records = [r for r in all_records if (r.category or "").casefold() == category_key]
+        if year is not None:
+            all_records = [r for r in all_records if r.year == year]
         total = len(all_records)
         start = (page - 1) * page_size
         end = start + page_size
@@ -323,6 +366,7 @@ def create_app(
             RecordItem(
                 file_id=r.file_id, title=r.title, authors=r.authors,
                 year=r.year, status=r.status.value, error_message=r.error_message,
+                category=r.category,
             )
             for r in page_records
         ]
@@ -448,78 +492,224 @@ def create_app(
 
     # --- Records classify/sync ---
 
+    class ManualClassification(BaseModel):
+        category: str
+
+        @field_validator("category")
+        @classmethod
+        def validate_category(cls, value: str) -> str:
+            category = value.strip()
+            if not 1 <= len(category) <= 128 or not category.isprintable():
+                raise ValueError("Category must contain 1–128 printable characters")
+            return category
+
     @app.post("/records/{file_id}/classify", dependencies=[Depends(_check_auth)])
-    def classify_record(file_id: str, force: bool = False):
-        """Classify a single record."""
-        file_id = _sanitize_str(file_id, 64)
+    def classify_record(file_id: str, force: bool = False, body: ManualClassification | None = None):
+        """Save a manual category, or apply the on-device classifier without a body."""
         from smartlit.classifier import DocumentClassifier
-        db = Database(config.database.path)
-        record = db.get_record(file_id)
-        if not record:
-            raise HTTPException(status_code=404, detail="Record not found")
-        classifier = DocumentClassifier(config=config.classifier)
-        result = classifier.classify(record, force=force)
-        if result.method != "skipped":
-            record.category = result.category
-            db.update_status(file_id, record.status, category=result.category)
-        db.close()
-        return {"success": True, "data": {"category": result.category, "method": result.method, "confidence": result.confidence}}
+
+        with _record_action_lock:
+            db = Database(config.database.path)
+            try:
+                record = db.get_record(file_id)
+                if record is None:
+                    raise HTTPException(status_code=404, detail="Record not found")
+                if record.status != ProcessingStatus.COMPLETED:
+                    raise HTTPException(status_code=409, detail="Only completed records can be classified")
+                if body is not None:
+                    category, method, confidence = body.category, "manual", None
+                elif record.category and not force:
+                    return {"success": True, "data": {
+                        "file_id": file_id, "category": record.category, "method": "skipped",
+                        "confidence": record.classification_confidence, "index_updated": None,
+                    }}
+                else:
+                    classifier = DocumentClassifier(
+                        config=config.classifier.model_copy(update={"use_llm": False}),
+                    )
+                    result = classifier.classify(
+                        title=record.title, authors=record.authors, year=record.year,
+                        file_path=record.original_path, keywords=record.research_tags,
+                    )
+                    if result.method == "disabled":
+                        raise HTTPException(status_code=409, detail="Automatic classification is disabled")
+                    category, method, confidence = result.category, result.method, result.confidence
+                if not db.set_classification(file_id, category, method, confidence):
+                    raise HTTPException(status_code=409, detail="Record status changed before classification")
+                record.category = category
+            finally:
+                db.close()
+
+            index_updated = None
+            if config.vector_store.enabled:
+                store = VectorStore(
+                    store_path=config.vector_store.path,
+                    collection_name=config.vector_store.collection,
+                )
+                try:
+                    index_updated = store.index_record(record) > 0
+                except Exception:
+                    index_updated = False
+                    logger.warning("Category was saved but local indexing could not be refreshed", exc_info=True)
+                finally:
+                    store.close()
+            _invalidate_stats_cache()
+        return {"success": True, "data": {
+            "file_id": file_id, "category": category, "method": method,
+            "confidence": confidence, "index_updated": index_updated,
+        }}
 
     @app.post("/records/{file_id}/sync", dependencies=[Depends(_check_auth)])
     def sync_record(file_id: str):
-        """Sync a single record to Obsidian."""
-        file_id = _sanitize_str(file_id, 64)
-        from smartlit.obsidian_output import ObsidianWriter
-        db = Database(config.database.path)
-        record = db.get_record(file_id)
-        if not record:
-            raise HTTPException(status_code=404, detail="Record not found")
-        writer = ObsidianWriter(vault_path=config.obsidian.vault_path, output_folder=config.obsidian.output_folder)
-        result = writer.write_note(record)
-        db.close()
-        return {"success": True, "data": {"synced": True, "path": str(result)}}
+        """Refresh the linked local Obsidian note without regenerating its prose."""
+        with _record_action_lock:
+            db = Database(config.database.path)
+            try:
+                record = db.get_record(file_id)
+            finally:
+                db.close()
+            if record is None:
+                raise HTTPException(status_code=404, detail="Record not found")
+            if record.status != ProcessingStatus.COMPLETED or not record.obsidian_note_path:
+                raise HTTPException(status_code=409, detail="No existing note for this completed record")
+            if not record.category:
+                raise HTTPException(status_code=409, detail="Save a category before updating its note")
+            try:
+                updated = _get_pipeline().obsidian_writer.refresh_category(
+                    record.obsidian_note_path, record.category,
+                )
+            except FileNotFoundError:
+                raise HTTPException(status_code=409, detail="The linked Obsidian note is missing")
+            except UnicodeError:
+                raise HTTPException(status_code=409, detail="The linked note is not UTF-8")
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            except OSError:
+                logger.warning("Cannot modify the linked Obsidian note", exc_info=True)
+                raise HTTPException(status_code=409, detail="Cannot write the linked Obsidian note")
+        return {"success": True, "data": {"file_id": file_id, "synced": True, "changed": updated}}
 
     # --- Sync endpoints ---
 
-    @app.get("/sync/status")
+    class SyncTestRequest(BaseModel):
+        target: Literal["notion", "feishu", "webhook", "obsidian"]
+        send_webhook_ping: bool = False
+
+    class ExternalSyncRequest(BaseModel):
+        target: Literal["notion", "feishu", "webhook"]
+        confirm_metadata_send: Literal[True]
+
+    def _sync_manager():
+        from smartlit.sync import SyncManager
+        return SyncManager(config)
+
+    def _vault_available() -> bool:
+        return Path(config.obsidian.vault_path).expanduser().is_dir()
+
+    @app.get("/sync/status", dependencies=[Depends(_check_auth)])
     def sync_status():
-        """Get sync service status."""
-        return {"notion": {"enabled": False, "status": "not_configured"}, "webhook": {"enabled": False, "status": "not_configured"}, "feishu": {"enabled": False, "status": "not_configured"}}
+        """Report local setup only; do not expose credentials or ping providers."""
+        raw = _sync_manager().get_status()
+        return {
+            **{
+                name: {
+                    "enabled": bool(raw.get(name, {}).get("enabled")),
+                    "configured": bool(raw.get(name, {}).get("configured")),
+                }
+                for name in ("notion", "feishu", "webhook")
+            },
+            "obsidian": {"enabled": True, "configured": _vault_available()},
+        }
 
     @app.post("/sync/test", dependencies=[Depends(_check_auth)])
-    def sync_test():
-        """Test sync connection."""
-        return {"success": True, "data": {"connected": False, "message": "No sync service configured"}}
+    def sync_test(request: SyncTestRequest | None = None):
+        """Check just the selected target; never include literature data."""
+        if request is None:
+            return {"success": True, "data": {"ok": False, "connected": False, "message": "Select a target"}}
+        if request.send_webhook_ping and request.target != "webhook":
+            raise HTTPException(status_code=422, detail="A test event is only available for Webhook")
+        if request.target == "obsidian":
+            ok = _vault_available()
+            return {"success": True, "data": {"ok": ok, "check": "local_path"}}
+        results = _sync_manager().test_connections(
+            [request.target], send_webhook_ping=request.send_webhook_ping
+        )
+        ok = bool(results.get(request.target, {}).get("ok"))
+        check = "configuration" if request.target == "webhook" and not request.send_webhook_ping else "connection"
+        return {"success": True, "data": {"ok": ok, "check": check}}
+
+    @app.post("/sync/records/{file_id}", dependencies=[Depends(_check_auth)])
+    def sync_record_to_target(file_id: str, request: ExternalSyncRequest):
+        """Send metadata from a completed record to one explicitly selected target."""
+        with closing(Database(config.database.path)) as db:
+            record = db.get_record(file_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Record not found")
+        if record.status != ProcessingStatus.COMPLETED:
+            raise HTTPException(status_code=409, detail="Only completed records can be sent")
+        manager = _sync_manager()
+        info = manager.get_status().get(request.target, {})
+        if not info.get("enabled") or not info.get("configured"):
+            raise HTTPException(status_code=409, detail="Target is not configured")
+        results = manager.sync_record(record, targets=[request.target])
+        if not results.get(request.target):
+            raise HTTPException(status_code=502, detail="The selected target did not confirm the update")
+        return {"success": True, "data": {"target": request.target, "synced": True}}
 
     # --- Scheduler ---
 
-    @app.get("/scheduler/status")
+    @app.get("/scheduler/status", dependencies=[Depends(_check_auth)])
     def scheduler_status():
-        """Get scheduler status."""
-        return {"enabled": False, "running": False, "max_consecutive_errors": 3, "jobs": []}
+        scheduler = scheduler_holder["scheduler"]
+        return {
+            "enabled": config.scheduler.enabled,
+            "max_consecutive_errors": config.scheduler.max_consecutive_errors,
+            **(scheduler.status() if scheduler is not None else {"running": False, "paused": False, "total_runs": 0}),
+        }
 
     @app.post("/scheduler/start", dependencies=[Depends(_check_auth)])
     def scheduler_start():
-        """Start the scheduled scan job."""
-        try:
-            from smartlit.scheduler import Scheduler
-        except ImportError:
-            raise HTTPException(status_code=500, detail="APScheduler not installed")
-        if config.scheduler.enabled:
-            scheduler = Scheduler(config=config, pipeline=_get_pipeline())
-            scheduler.start()
-            return {"success": True, "data": {"status": "started"}}
-        return {"success": True, "data": {"status": "disabled", "message": "Scheduler is disabled in config"}}
+        from smartlit.scheduler import ScanScheduler
+
+        with scheduler_lock:
+            if scheduler_holder["scheduler"] is not None:
+                return {"success": True, "data": {"status": "already_running"}}
+            if not config.scheduler.enabled:
+                return {"success": True, "data": {"status": "disabled"}}
+
+            def scan_now():
+                try:
+                    return _get_pipeline().run()
+                finally:
+                    _invalidate_stats_cache()
+
+            scheduler = ScanScheduler(config=config.scheduler, scan_fn=scan_now)
+            if not scheduler.start():
+                raise HTTPException(status_code=503, detail="Scheduler did not start")
+            scheduler_holder["scheduler"] = scheduler
+        return {"success": True, "data": {"status": "started"}}
+
+    @app.post("/scheduler/stop", dependencies=[Depends(_check_auth)])
+    def scheduler_stop():
+        with scheduler_lock:
+            scheduler = scheduler_holder["scheduler"]
+            if scheduler is None:
+                return {"success": True, "data": {"status": "not_running"}}
+            scheduler.stop()
+            scheduler_holder["scheduler"] = None
+        return {"success": True, "data": {"status": "stopped"}}
 
     # --- Pipeline control ---
 
+    def _pipeline_action(action: str):
+        status = _get_pipeline().request_control(action)
+        if status is None:
+            raise HTTPException(status_code=409, detail=f"Pipeline cannot {action} in its current state")
+        return {"success": True, "data": status}
+
     @app.post("/pipeline/pause", dependencies=[Depends(_check_auth)])
     def pipeline_pause():
-        pipe = _get_pipeline()
-        if hasattr(pipe, "pause"):
-            pipe.pause()
-            return {"success": True, "data": {"status": "paused"}}
-        return {"status": "no_controller"}
+        return _pipeline_action("pause")
 
     @app.post("/pipeline/run", dependencies=[Depends(_check_auth)])
     def pipeline_run(resume: bool = False, retry_failed: bool = False):
@@ -534,27 +724,15 @@ def create_app(
 
     @app.post("/pipeline/resume", dependencies=[Depends(_check_auth)])
     def pipeline_resume():
-        pipe = _get_pipeline()
-        if hasattr(pipe, "resume"):
-            pipe.resume()
-            return {"success": True, "data": {"status": "resumed"}}
-        return {"success": True}
+        return _pipeline_action("resume")
 
     @app.post("/pipeline/stop", dependencies=[Depends(_check_auth)])
     def pipeline_stop():
-        pipe = _get_pipeline()
-        if hasattr(pipe, "stop"):
-            pipe.stop()
-            return {"success": True, "data": {"status": "stopped"}}
-        return {"success": True}
+        return _pipeline_action("stop")
 
     @app.get("/pipeline/status")
     def pipeline_status():
-        pipe = _get_pipeline()
-        if hasattr(pipe, "controller") and pipe.controller is not None:
-            status = pipe.get_status()
-            return {"success": True, "data": status}
-        return {"success": True, "data": {"state": "idle", "current_file": None, "progress": {"total": 0, "completed": 0, "failed": 0, "pending": 0, "current_stage": "idle"}}}
+        return {"success": True, "data": _get_pipeline().get_status()}
 
     # --- Classification ---
 
@@ -598,10 +776,13 @@ def create_app(
     # --- Import ---
 
     @app.post("/import/scan", dependencies=[Depends(_check_auth)])
-    def import_scan():
-        """Trigger import scan."""
-        pipe = _get_pipeline()
-        result = pipe.scan()
+    def import_scan(body: ImportScanRequest | None = None):
+        """Scan and process supported documents in the given local directory."""
+        selected = (body.scan_dir or "").strip() if body else ""
+        target = Path(selected or config.scan.scan_dir).expanduser()
+        if not target.is_dir():
+            raise HTTPException(status_code=404, detail="Scan directory not found")
+        result = _get_pipeline().run(scan_dir=target.resolve())
         _invalidate_stats_cache()
         return {"success": True, "data": result}
 
@@ -730,9 +911,10 @@ def create_app(
 
     class RagQueryRequest(BaseModel):
         question: str
-        scope: str = "all"
-        top_k: int = 5
+        scope: str = Field(default="all", min_length=1, max_length=200)
+        top_k: int = Field(default=5, ge=1, le=20)
         include_sources: bool = True
+        generate: bool = Field(default=False, strict=True)
 
     @app.post("/rag/query", dependencies=[Depends(_check_auth)])
     def rag_query_post(body: RagQueryRequest):
@@ -743,8 +925,17 @@ def create_app(
             raise HTTPException(status_code=400, detail="Question is required")
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
         engine = RAGEngine(vector_store=store, config=config)
-        result = engine.query(question=question, scope=body.scope, top_k=body.top_k, include_sources=body.include_sources)
-        return {"success": True, "data": result}
+        try:
+            result = engine.query(
+                question=question,
+                scope=body.scope,
+                top_k=body.top_k,
+                include_sources=body.include_sources,
+                generate=body.generate,
+            )
+            return {"success": True, "data": result}
+        finally:
+            store.close()
 
     @app.get("/rag/query")
     def rag_query_get():
@@ -763,17 +954,25 @@ def create_app(
         """Rebuild vector store index."""
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
         db = Database(config.database.path)
-        records = [r for r in db.get_all_records() if r.status.value == "completed"]
-        count = store.rebuild_from_records(records)
-        db.close()
-        return {"success": True, "data": {"rebuilt": count}}
+        try:
+            records = [r for r in db.get_all_records() if r.status.value == "completed"]
+            count = store.rebuild_from_records(records, replace_all=True)
+            return {"success": True, "data": {
+                "rebuilt": count, "records": len(records), "retrieval_mode": store.retrieval_mode,
+            }}
+        finally:
+            db.close()
+            store.close()
 
     @app.get("/index/status")
     def index_status():
         """Get vector store index status."""
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
-        status = store.status(enabled=config.vector_store.enabled)
-        return {"success": True, "data": status.to_dict()}
+        try:
+            status = store.status(enabled=config.vector_store.enabled)
+            return {"success": True, "data": status.to_dict()}
+        finally:
+            store.close()
 
     # --- Auth ---
 
@@ -795,8 +994,12 @@ def create_app(
     def report(file_id: str):
         """Get conversion report for a file."""
         report_dir = Path(config.report.output_dir)
-        report_path = report_dir / f"{file_id}.json"
-        if not report_path.exists():
+        if not file_id.isalnum():
+            raise HTTPException(status_code=404, detail="Report not found")
+        report_path = report_dir / f"{file_id}_report.json"
+        if not report_path.is_file():
+            report_path = report_dir / f"{file_id}.json"
+        if not report_path.is_file():
             raise HTTPException(status_code=404, detail="Report not found")
         data = json.loads(report_path.read_text(encoding="utf-8"))
         return {"success": True, "data": data}
@@ -852,7 +1055,7 @@ def create_app(
     # --- /api/ prefix route aliases for frontend ---
     _api_excluded_paths = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/{full_path:path}", "/ws/progress"}
     for _route in list(app.routes):
-        if not hasattr(_route, "methods"):
+        if not isinstance(_route, APIRoute):
             continue
         if _route.path in _api_excluded_paths:
             continue
@@ -862,6 +1065,8 @@ def create_app(
                 _api_path,
                 endpoint=_route.endpoint,
                 methods=[_method],
+                dependencies=list(_route.dependencies),
+                response_model=_route.response_model,
             )
 
 

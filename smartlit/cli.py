@@ -349,12 +349,15 @@ def init(output_path: str = typer.Option("config.yaml", "--output", "-o")):
     """生成默认配置文件"""
     import shutil
 
-    default_config = Path(__file__).parent.parent / "config.default.yaml"
-    if default_config.exists():
+    default_config = Path(__file__).with_name("config.default.yaml")
+    if not default_config.is_file():  # Source checkout or editable installation.
+        default_config = Path(__file__).resolve().parents[1] / "config.default.yaml"
+    if default_config.is_file():
         shutil.copy(default_config, output_path)
         console.print(f"[green]配置文件已生成: {output_path}[/green]")
     else:
         console.print("[red]未找到默认配置模板[/red]")
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -939,18 +942,15 @@ def index_rebuild(
     if limit > 0:
         records = records[:limit]
 
-    if not records:
-        console.print("[yellow]数据库中没有已完成的文献记录[/yellow]")
-        db.close()
-        return
-
     if reset:
         console.print("[blue]正在清空现有索引...[/blue]")
 
     store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
 
     if reset:
-        store.reset()
+        if not store.reset():
+            db.close()
+            raise typer.Exit(code=1)
         store = VectorStore(store_path=config.vector_store.path, collection_name=config.vector_store.collection)
 
     if not store.available:
@@ -959,8 +959,8 @@ def index_rebuild(
         return
 
     console.print(f"[blue]正在为 {len(records)} 篇文献重建向量索引...[/blue]")
-    count = store.rebuild_from_records(records)
-    console.print(f"[green]重建完成: {count} 篇文献已索引[/green]")
+    count = store.rebuild_from_records(records, replace_all=limit <= 0)
+    console.print(f"[green]重建完成: {len(records)} 篇文献，{count} 个索引片段[/green]")
     db.close()
 
 

@@ -91,7 +91,7 @@ class PDFCleaner:
     # Public API
     # ------------------------------------------------------------------
 
-    def clean(self, pdf_path: Path) -> Path | None:
+    def clean(self, pdf_path: Path, *, output_id: str | None = None) -> Path | None:
         """Clean a PDF file and return the path to the cleaned copy, or None on failure.
 
         The original file is never modified.
@@ -105,9 +105,13 @@ class PDFCleaner:
             logger.error("PDF file not found: %s", pdf_path)
             return None
 
+        if output_id is not None and not output_id.isalnum():
+            raise ValueError("Cleaning output ID must be alphanumeric")
+        output_name = f"{output_id}.pdf" if output_id else pdf_path.name
+        unlocked_name = f"unlocked_{output_name}" if output_id else None
         try:
             # Step 0: Password removal (may produce a new file)
-            unlocked_path = self._handle_password(pdf_path)
+            unlocked_path = self._handle_password(pdf_path, output_name=unlocked_name)
 
             reader = self._open_pdf(unlocked_path or pdf_path)
             if reader is None:
@@ -132,13 +136,13 @@ class PDFCleaner:
                     writer.add_metadata(reader.metadata)
 
             # Write intermediate cleaned PDF
-            output_path = self.output_dir / pdf_path.name
+            output_path = self.output_dir / output_name
             with open(output_path, "wb") as f:
                 writer.write(f)
 
             # Post-processing with fitz (border cropping + blank page removal)
             if self.config.border_cropping or self.config.blank_page_removal:
-                output_path = self._post_process_fitz(output_path, pdf_path.name)
+                output_path = self._post_process_fitz(output_path, output_name)
 
             logger.info("Cleaned PDF saved: %s", output_path)
             return output_path
@@ -151,7 +155,7 @@ class PDFCleaner:
     # Password handling (T1.3)
     # ------------------------------------------------------------------
 
-    def _handle_password(self, pdf_path: Path) -> Path | None:
+    def _handle_password(self, pdf_path: Path, *, output_name: str | None = None) -> Path | None:
         """Try to remove password protection using built-in and custom dictionaries.
 
         Returns the path to the unlocked file, or None if no password worked.
@@ -170,13 +174,13 @@ class PDFCleaner:
 
         # Try pikepdf first (more robust)
         if HAS_PIKEPDF:
-            result = self._try_pikepdf_decrypt(pdf_path, passwords)
+            result = self._try_pikepdf_decrypt(pdf_path, passwords, output_name=output_name)
             if result is not None:
                 return result
 
         # Fallback to pypdf
         if HAS_PYPDF:
-            result = self._try_pypdf_decrypt(pdf_path, passwords)
+            result = self._try_pypdf_decrypt(pdf_path, passwords, output_name=output_name)
             if result is not None:
                 return result
 
@@ -208,13 +212,13 @@ class PDFCleaner:
         return False
 
     def _try_pikepdf_decrypt(
-        self, pdf_path: Path, passwords: list[str]
+        self, pdf_path: Path, passwords: list[str], *, output_name: str | None = None
     ) -> Path | None:
         """Try to decrypt using pikepdf with a list of passwords."""
         for pwd in passwords:
             try:
                 with pikepdf.open(str(pdf_path), password=pwd) as pdf:
-                    output_path = self.output_dir / pdf_path.name
+                    output_path = self.output_dir / (output_name or pdf_path.name)
                     pdf.save(str(output_path))
                     logger.info(
                         "Decrypted with pikepdf using password %r: %s",
@@ -230,7 +234,7 @@ class PDFCleaner:
         return None
 
     def _try_pypdf_decrypt(
-        self, pdf_path: Path, passwords: list[str]
+        self, pdf_path: Path, passwords: list[str], *, output_name: str | None = None
     ) -> Path | None:
         """Try to decrypt using pypdf with a list of passwords."""
         for pwd in passwords:
@@ -241,7 +245,7 @@ class PDFCleaner:
                     writer = PdfWriter()
                     for page in reader.pages:
                         writer.add_page(page)
-                    output_path = self.output_dir / pdf_path.name
+                    output_path = self.output_dir / (output_name or pdf_path.name)
                     with open(output_path, "wb") as f:
                         writer.write(f)
                     logger.info(

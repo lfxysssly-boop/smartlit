@@ -50,25 +50,24 @@ class TestSchedulerEndpoint:
 
 
 class TestPipelineControllerEndpoints:
-    def test_pipeline_status_no_controller(self, client):
+    def test_pipeline_status_idle(self, client):
         response = client.get("/pipeline/status")
         assert response.status_code == 200
         data = response.json()
         assert data["success"] is True
-        assert data["data"]["state"] in ("idle", "no_controller")
+        assert data["data"]["state"] == "idle"
 
-    def test_pipeline_pause_no_controller(self, client):
+    def test_pipeline_pause_while_idle(self, client):
         response = client.post("/pipeline/pause")
-        assert response.status_code == 200
-        assert response.json()["status"] == "no_controller"
+        assert response.status_code == 409
 
-    def test_pipeline_resume_no_controller(self, client):
+    def test_pipeline_resume_while_idle(self, client):
         response = client.post("/pipeline/resume")
-        assert response.status_code == 200
+        assert response.status_code == 409
 
-    def test_pipeline_stop_no_controller(self, client):
+    def test_pipeline_stop_while_idle(self, client):
         response = client.post("/pipeline/stop")
-        assert response.status_code == 200
+        assert response.status_code == 409
 
     def test_classify_not_found(self, client):
         response = client.post("/records/nonexistent/classify")

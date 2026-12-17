@@ -4,8 +4,8 @@
 
 | 格式 | 扩展名 | 处理方式 | 备注 |
 |------|--------|----------|------|
-| PDF | `.pdf` | MinerU 直接解析 | 主力格式，5 种后端自动降级 |
-| Word | `.docx` | LibreOffice 转 PDF → 解析 | 需要 LibreOffice |
+| PDF | `.pdf` | 默认本机 MarkItDown | 自动回退不选择云端 |
+| Word | `.docx` | 默认本机 MarkItDown 直读 | 保留可提取的正文与表格；不声称原始页码或版式一致 |
 | CAJ | `.caj` | 格式转换 → 解析 | 知网专有格式 |
 | NH | `.nh` | 格式转换 → 解析 | 知网专有格式 |
 | KDH | `.kdh` | 格式转换 → 解析 | 知网专有格式 |
@@ -46,20 +46,22 @@
 
 ## PDF 解析后端
 
-MinerU 支持 5 种后端，按优先级自动降级：
+选择云端还需显式设置 `mineru.allow_cloud_upload: true`。自动回退仅使用本机后端。
 
 | 后端 | 类型 | 说明 |
 |------|------|------|
-| cloud_agent | 云端 | MinerU Agent API（推荐） |
+| cloud_agent | 云端 | MinerU Agent API |
 | cloud_v4 | 云端 | MinerU v4 API |
 | local_cli | 本地 | magic-pdf CLI 工具 |
 | local_python | 本地 | Python 库直接调用 |
-| markitdown | 本地 | Microsoft MarkItDown（Office 文件） |
+| markitdown | 本地 | Microsoft MarkItDown（默认，文本型 PDF、DOCX） |
 
 ## OCR 自动启用
 
-当满足以下条件时自动启用 OCR：
+检测到以下情况时会请求 OCR，但实际识别需另配支持 OCR 的后端：
 - 每页平均字符数 < min_chars_per_page
 - 可打印字符比例 < min_printable_ratio
 
 适用场景：扫描版 PDF、图片型 PDF。
+
+默认 Office 后端对 DOCX 不经 PDF 转换、PDF 清洗或 PDF 大小阈值。检索指向原 DOCX 文献条目，不能从重排的 Word 文档推测固定页码。
